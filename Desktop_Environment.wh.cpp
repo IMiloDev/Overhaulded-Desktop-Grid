@@ -7,12 +7,12 @@
 // @github          https://github.com/IMiloDev
 // @homepage        https://github.com/IMiloDev/Modern-Desktop-Environment-Repo
 // @include         explorer.exe
-// @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -lshell32
+// @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -lshell32 -lshlwapi
 // ==/WindhawkMod==
-// ==/WindhawkModReadme==
+// ==WindhawkModReadme==
 /*
 */
-// ==/WindhawkModSettings==
+
 #include <windhawk_utils.h>
 
 #include <windows.h>
@@ -26,6 +26,8 @@
 #include <dcomp.h>
 #include <ole2.h>
 #include <shlobj.h>
+#include <knownfolders.h>
+#include <shlwapi.h>
 
 #ifndef ABM_GETAUTOHIDEBAREX
 #define ABM_GETAUTOHIDEBAREX 0x0000000B
@@ -42,6 +44,7 @@ namespace {
 
 constexpr UINT_PTR kSubclassId = 0x4F444747;
 constexpr int kFrameIntervalMs = 16;
+constexpr uint64_t kGpuSurfacePixelLimit = 16777216ull;
 constexpr float kVisibleRadiusCells = 3.25f * 0.93f * 0.95f;
 constexpr int kVisibleRadiusBounds = 3;
 constexpr float kCornerScale = 0.23f;
@@ -62,7 +65,9 @@ constexpr float kAppearMs = 200.0f;        // fade/scale-in of one cell on pick-
 constexpr float kAppearStaggerMs = 40.0f;  // extra delay per cell of distance from the icon
 constexpr float kSettleMs = 300.0f;        // drop: target cell presses into place, grid fades
 constexpr float kIconSettleMs = 260.0f;    // drop: real icons glide into their cell
-constexpr ULONGLONG kReleaseHoldMs = 350;  // overlay lifetime after release (> both settles)
+constexpr float kWhiteboardFadeMs = 300.0f; // whiteboard fades after a successful drop
+constexpr float kFolderDropAnimationMs = 560.0f;
+constexpr ULONGLONG kReleaseHoldMs = 820;  // overlay lifetime after release (> all drop animations)
 
 struct Dib {
     HBITMAP bitmap = nullptr;
@@ -114,6 +119,9 @@ struct Dib {
 std::atomic<HWND> g_defView{nullptr};
 std::atomic<HWND> g_listView{nullptr};
 std::atomic<bool> g_dragActive{false};
+std::atomic<bool> g_hideDroppedItems{false};
+std::vector<int> g_suppressedDesktopIndices;
+int g_suppressedItemCount = 0;
 std::atomic<bool> g_running{true};
 std::atomic<int> g_dragButton{VK_LBUTTON};
 std::atomic<ULONGLONG> g_releaseTick{0};
@@ -150,15 +158,10 @@ bool g_gpuRenderer = false;
 int g_gpuSurfaceWidth = 0;
 int g_gpuSurfaceHeight = 0;
 UINT g_gpuMaxSurfaceDimension = 0;
-bool g_gpuRecoveryAttempted = false;
 bool g_hasLastScene = false;
 bool g_lastFrameWasAnimated = false;
 uint64_t g_lastSceneHash = 0;
 unsigned g_lastSceneGeneration = 0;
-std::vector<POINT> g_releaseOccupiedCells;
-int g_releaseOccupiedItemCount = -1;
-ULONGLONG g_releaseOccupiedCacheTick = 0;
-bool g_releaseOccupiedCacheValid = false;
 POINT g_lastOverlayOrigin = {};
 int g_lastOverlayWidth = 0;
 int g_lastOverlayHeight = 0;
@@ -194,6 +197,14 @@ bool ShowGpuOverlay() {
         g_lastOverlayOrigin.x, g_lastOverlayOrigin.y,
         g_lastOverlayWidth, g_lastOverlayHeight,
         SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE;
+}
+
+bool PresentGpuFrame() {
+    if (!g_swapChain || !g_compositionDevice) return false;
+    HRESULT hr = g_swapChain->Present(0, 0);
+    if (SUCCEEDED(hr)) hr = g_compositionDevice->Commit();
+    if (SUCCEEDED(hr) && !ShowGpuOverlay()) hr = E_FAIL;
+    return SUCCEEDED(hr);
 }
 
 bool EnsureD2DFactory() {
@@ -284,11 +295,17 @@ bool CreateOverlay(bool gpuComposition) {
     }
 
     const DWORD exStyle = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
-        (gpuComposition ? WS_EX_NOREDIRECTIONBITMAP : WS_EX_LAYERED);
+        WS_EX_LAYERED | (gpuComposition ? WS_EX_NOREDIRECTIONBITMAP : 0);
     g_overlay = CreateWindowExW(
         exStyle, wc.lpszClassName, L"", WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
     g_overlayPositionValid = false;
+    if (g_overlay && gpuComposition &&
+        !SetLayeredWindowAttributes(g_overlay, 0, 255, LWA_ALPHA)) {
+        DestroyWindow(g_overlay);
+        g_overlay = nullptr;
+        return false;
+    }
     return g_overlay != nullptr;
 }
 
@@ -509,7 +526,24 @@ bool InitializeFallbackRenderer() {
 }
 
 bool InitializeRenderer() {
-    DestroyOverlay();
+    if (InitializeGpuRenderer()) {
+        const POINT origin = {
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN)
+        };
+        const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        const uint64_t pixelCount = static_cast<uint64_t>(width) *
+                                    static_cast<uint64_t>(height);
+        if (width > 0 && height > 0 &&
+            static_cast<UINT>(width) <= g_gpuMaxSurfaceDimension &&
+            static_cast<UINT>(height) <= g_gpuMaxSurfaceDimension &&
+            pixelCount <= kGpuSurfacePixelLimit &&
+            EnsureGpuSurface(width, height) &&
+            PositionGpuOverlay(origin, width, height)) {
+            return true;
+        }
+    }
     return InitializeFallbackRenderer();
 }
 
@@ -532,6 +566,7 @@ struct DropTarget {
 SRWLOCK g_dropTargetLock = SRWLOCK_INIT;
 std::vector<DropTarget> g_dropTargets;
 std::vector<POINT> g_folderCells;
+std::vector<POINT> g_occupiedCells;
 
 // Extent of one desktop item (icon + label) relative to its icon centre, captured in
 // BeginDrag. This is the rectangle Explorer requires to fit the work area.
@@ -545,9 +580,22 @@ std::atomic<float> g_tiltY{0.0f};
 // Bumped on every BeginDrag so the drag-bitmap cache never outlives its drag.
 std::atomic<unsigned> g_dragGeneration{0};
 UINT g_dragImageMessage = 0;
+std::atomic<bool> g_dragImageListViewSubclassed{false};
+
+LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
+                                       LPARAM lParam, DWORD_PTR refData);
 ULONGLONG g_dragStartTick = 0;         // BeginDrag time, drives the pick-up animation
 POINT g_releaseCursor = {};            // cursor at release, so the drop cell stays put
 std::atomic<bool> g_dropFinished{false}; // DoDragDrop returned with a real drop
+std::vector<uint32_t> g_dropImagePixels;
+int g_dropImageWidth = 0;
+int g_dropImageHeight = 0;
+POINT g_dropImageOffset = {};
+std::atomic<bool> g_dropAnimationActive{false};
+ULONGLONG g_dropAnimationStart = 0;
+POINT g_dropAnimationStartCenter = {};
+POINT g_dropAnimationTargetCenter = {};
+ID2D1Bitmap* g_dropAnimationBitmap = nullptr;
 
 struct TargetAnimation {
     int cellX = INT_MIN;
@@ -692,18 +740,7 @@ void UpdateTilt(POINT cursor) {
     g_tiltY.store(g_tilt.angleY);
 }
 
-// Work areas (monitor minus taskbar) used to hide grid cells that do not fit.
-BOOL CALLBACK CollectWorkAreaProc(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(monitor, &info)) {
-        reinterpret_cast<std::vector<RECT>*>(param)->push_back(info.rcWork);
-    }
-    return TRUE;
-}
-
-// Whiteboard areas also account for auto-hide taskbars, whose space may not be
-// removed from MONITORINFO::rcWork while the taskbar is hidden.
+// Shared desktop work areas used by the whiteboard, drag grid and drop settling.
 struct WhiteboardAreaData {
     std::vector<RECT> taskbarRects;
     std::vector<RECT> workAreas;
@@ -724,8 +761,8 @@ BOOL CALLBACK CollectTaskbarWindowProc(HWND window, LPARAM param) {
     return TRUE;
 }
 
-BOOL CALLBACK CollectWhiteboardWorkAreaProc(HMONITOR monitor, HDC, LPRECT,
-                                             LPARAM param) {
+BOOL CALLBACK CollectDesktopWorkAreaProc(HMONITOR monitor, HDC, LPRECT,
+                                           LPARAM param) {
     MONITORINFO info = {};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(monitor, &info)) return TRUE;
@@ -771,13 +808,12 @@ BOOL CALLBACK CollectWhiteboardWorkAreaProc(HMONITOR monitor, HDC, LPRECT,
         }
     }
 
-    // The shell taskbar can slide over the full work area when auto-hide is
-    // activated. Its window rectangle gives the edge and thickness even then.
     for (const RECT& bar : data->taskbarRects) {
         if (bar.right <= info.rcMonitor.left || bar.left >= info.rcMonitor.right ||
             bar.bottom <= info.rcMonitor.top || bar.top >= info.rcMonitor.bottom) {
             continue;
         }
+
         const LONG barWidth = bar.right - bar.left;
         const LONG barHeight = bar.bottom - bar.top;
         const bool horizontal = barWidth >= barHeight;
@@ -791,7 +827,8 @@ BOOL CALLBACK CollectWhiteboardWorkAreaProc(HMONITOR monitor, HDC, LPRECT,
                 area.bottom = std::min(area.bottom,
                     std::max(info.rcMonitor.top, info.rcMonitor.bottom - thickness));
             }
-        } else if (!horizontal && barHeight >= (info.rcMonitor.bottom - info.rcMonitor.top) / 2) {
+        } else if (!horizontal &&
+                   barHeight >= (info.rcMonitor.bottom - info.rcMonitor.top) / 2) {
             const LONG thickness = std::max<LONG>(1, barWidth);
             if (bar.left <= info.rcMonitor.left + 2 && bar.right > info.rcMonitor.left) {
                 area.left = std::max(area.left,
@@ -808,6 +845,35 @@ BOOL CALLBACK CollectWhiteboardWorkAreaProc(HMONITOR monitor, HDC, LPRECT,
         data->workAreas.push_back(area);
     }
     return TRUE;
+}
+
+void CollectDesktopWorkAreas(std::vector<RECT>& workAreas) {
+    WhiteboardAreaData data;
+    EnumWindows(CollectTaskbarWindowProc, reinterpret_cast<LPARAM>(&data));
+
+    APPBARDATA taskbarData = {};
+    taskbarData.cbSize = sizeof(taskbarData);
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &taskbarData) &&
+        taskbarData.rc.right > taskbarData.rc.left &&
+        taskbarData.rc.bottom > taskbarData.rc.top) {
+        data.taskbarRects.push_back(taskbarData.rc);
+    }
+
+    EnumDisplayMonitors(nullptr, nullptr, CollectDesktopWorkAreaProc,
+                        reinterpret_cast<LPARAM>(&data));
+    workAreas = std::move(data.workAreas);
+
+    if (workAreas.empty()) {
+        const POINT origin = {
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN)
+        };
+        const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (width > 0 && height > 0) {
+            workAreas.push_back({origin.x, origin.y, origin.x + width, origin.y + height});
+        }
+    }
 }
 
 bool SameWorkAreas(const std::vector<RECT>& first, const std::vector<RECT>& second) {
@@ -861,36 +927,37 @@ void RenderWhiteboard() {
     if (width <= 0 || height <= 0) return;
 
     const ULONGLONG areaCheckTick = GetTickCount64();
+    const ULONGLONG releasedAt = g_releaseTick.load();
+    const bool fading = releasedAt != 0;
+    const float fadeProgress = fading
+        ? std::clamp(static_cast<float>(areaCheckTick - releasedAt) / kWhiteboardFadeMs, 0.0f, 1.0f)
+        : 0.0f;
+    const float opacity = 1.0f - SmoothStep(fadeProgress);
     const bool sameCanvas = g_whiteboardDrawn.load() && IsWindowVisible(g_overlay) &&
         g_whiteboardOrigin.x == origin.x && g_whiteboardOrigin.y == origin.y &&
         g_whiteboardWidth == width && g_whiteboardHeight == height;
-    if (sameCanvas && areaCheckTick - g_whiteboardAreaCheckTick < 100) return;
+    if (sameCanvas && !fading && areaCheckTick - g_whiteboardAreaCheckTick < 100) return;
 
-    WhiteboardAreaData areaData;
-    EnumWindows(CollectTaskbarWindowProc,
-                reinterpret_cast<LPARAM>(&areaData));
-    APPBARDATA taskbarData = {};
-    taskbarData.cbSize = sizeof(taskbarData);
-    if (SHAppBarMessage(ABM_GETTASKBARPOS, &taskbarData) &&
-        taskbarData.rc.right > taskbarData.rc.left &&
-        taskbarData.rc.bottom > taskbarData.rc.top) {
-        areaData.taskbarRects.push_back(taskbarData.rc);
-    }
-    EnumDisplayMonitors(nullptr, nullptr, CollectWhiteboardWorkAreaProc,
-                        reinterpret_cast<LPARAM>(&areaData));
-    std::vector<RECT>& workAreas = areaData.workAreas;
-    if (workAreas.empty()) {
-        workAreas.push_back({origin.x, origin.y, origin.x + width, origin.y + height});
-    }
+    std::vector<RECT> workAreas;
+    CollectDesktopWorkAreas(workAreas);
 
-    if (sameCanvas && SameWorkAreas(g_whiteboardWorkAreas, workAreas)) {
+    if (sameCanvas && !fading && SameWorkAreas(g_whiteboardWorkAreas, workAreas)) {
         g_whiteboardAreaCheckTick = areaCheckTick;
         return;
     }
 
-    if (!EnsureSurface(width, height) || !EnsureD2DResources()) return;
-    RECT surfaceRect = {0, 0, g_surfaceWidth, g_surfaceHeight};
-    if (FAILED(g_d2dDcTarget->BindDC(g_surface.dc, &surfaceRect))) return;
+    if (g_gpuRenderer) {
+        if (!EnsureGpuSurface(width, height) ||
+            !PositionGpuOverlay(origin, width, height)) {
+            g_whiteboardDrawn = false;
+            RecoverRenderer();
+            return;
+        }
+    } else {
+        if (!EnsureSurface(width, height) || !EnsureD2DResources()) return;
+        RECT surfaceRect = {0, 0, g_surfaceWidth, g_surfaceHeight};
+        if (FAILED(g_d2dDcTarget->BindDC(g_surface.dc, &surfaceRect))) return;
+    }
 
     const float pitchX = static_cast<float>(std::max(16, g_pitchX));
     const float pitchY = static_cast<float>(std::max(16, g_pitchY));
@@ -919,12 +986,12 @@ void RenderWhiteboard() {
             D2D1::RectF(left, top, right, bottom), cornerRadius, cornerRadius
         };
 
-        g_fillBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.025f));
-        g_borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f));
+        g_fillBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.025f * opacity));
+        g_borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f * opacity));
         g_d2dTarget->FillRoundedRectangle(board, g_fillBrush);
         g_d2dTarget->DrawRoundedRectangle(board, g_borderBrush, 2.0f);
 
-        g_borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f));
+        g_borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f * opacity));
         for (int row = 0; row < rows; ++row) {
             const float y = top + (row + 0.5f) * spacingY;
             for (int column = 0; column < columns; ++column) {
@@ -943,26 +1010,116 @@ void RenderWhiteboard() {
 
     if (FAILED(g_d2dTarget->EndDraw())) {
         g_whiteboardDrawn = false;
-        ReleaseD2DTarget();
+        if (g_gpuRenderer) RecoverRenderer();
+        else ReleaseD2DTarget();
         return;
     }
 
-    SIZE size = {width, height};
-    POINT source = {0, 0};
-    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    if (UpdateLayeredWindow(g_overlay, nullptr, &origin, &size,
-            g_surface.dc, &source, 0, &blend, ULW_ALPHA)) {
-        SetWindowPos(g_overlay, HWND_TOPMOST, origin.x, origin.y,
-            width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        g_whiteboardOrigin = origin;
-        g_whiteboardWidth = width;
-        g_whiteboardHeight = height;
-        g_whiteboardWorkAreas = workAreas;
-        g_whiteboardAreaCheckTick = areaCheckTick;
-        g_whiteboardDrawn = true;
+    bool presented = false;
+    if (g_gpuRenderer) {
+        presented = PresentGpuFrame();
     } else {
-        g_whiteboardDrawn = false;
+        SIZE size = {width, height};
+        POINT source = {0, 0};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        presented = UpdateLayeredWindow(g_overlay, nullptr, &origin, &size,
+            g_surface.dc, &source, 0, &blend, ULW_ALPHA) != FALSE;
+        if (presented) {
+            SetWindowPos(g_overlay, HWND_TOPMOST, origin.x, origin.y,
+                width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     }
+    if (!presented) {
+        g_whiteboardDrawn = false;
+        if (g_gpuRenderer) RecoverRenderer();
+        return;
+    }
+
+    g_whiteboardOrigin = origin;
+    g_whiteboardWidth = width;
+    g_whiteboardHeight = height;
+    g_whiteboardWorkAreas = workAreas;
+    g_whiteboardAreaCheckTick = areaCheckTick;
+    g_whiteboardDrawn = true;
+}
+
+bool RenderDropAnimation(ULONGLONG now) {
+    if (!g_dropAnimationActive.load() || !g_overlay || !IsWindow(g_overlay)) return false;
+    const float t = std::clamp(static_cast<float>(now - g_dropAnimationStart) /
+                               kFolderDropAnimationMs, 0.0f, 1.0f);
+    const float eased = t * t * (3.0f - 2.0f * t);
+    const float shrink = 1.0f - 0.78f * eased;
+    const float opacity = 1.0f - eased;
+
+    POINT center = {
+        static_cast<LONG>(std::lround(
+            g_dropAnimationStartCenter.x +
+            (g_dropAnimationTargetCenter.x - g_dropAnimationStartCenter.x) * eased)),
+        static_cast<LONG>(std::lround(
+            g_dropAnimationStartCenter.y +
+            (g_dropAnimationTargetCenter.y - g_dropAnimationStartCenter.y) * eased))
+    };
+
+    if (t >= 1.0f) {
+        g_dropAnimationActive.store(false);
+        if (g_dropAnimationBitmap) {
+            g_dropAnimationBitmap->Release();
+            g_dropAnimationBitmap = nullptr;
+        }
+        return false;
+    }
+
+    POINT origin = {GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN)};
+    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (width <= 0 || height <= 0) return false;
+    if (g_gpuRenderer) {
+        if (!EnsureGpuSurface(width, height) || !PositionGpuOverlay(origin, width, height)) return false;
+    } else {
+        if (!EnsureSurface(width, height) || !EnsureD2DResources()) return false;
+        RECT surfaceRect = {0, 0, g_surfaceWidth, g_surfaceHeight};
+        if (FAILED(g_d2dDcTarget->BindDC(g_surface.dc, &surfaceRect))) return false;
+    }
+
+    if (!g_dropAnimationBitmap) {
+        const D2D1_BITMAP_PROPERTIES properties = {
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f
+        };
+        if (FAILED(g_d2dTarget->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(g_dropImageWidth),
+                            static_cast<UINT32>(g_dropImageHeight)),
+                g_dropImagePixels.data(),
+                static_cast<UINT32>(g_dropImageWidth * sizeof(uint32_t)),
+                &properties, &g_dropAnimationBitmap))) return false;
+    }
+
+    g_d2dTarget->BeginDraw();
+    g_d2dTarget->Clear(D2D1::ColorF(0, 0, 0, 0));
+    const float halfW = g_dropImageWidth * 0.5f * shrink;
+    const float halfH = g_dropImageHeight * 0.5f * shrink;
+    const D2D1_RECT_F destination = D2D1::RectF(
+        static_cast<float>(center.x - origin.x) - halfW,
+        static_cast<float>(center.y - origin.y) - halfH,
+        static_cast<float>(center.x - origin.x) + halfW,
+        static_cast<float>(center.y - origin.y) + halfH);
+    g_d2dTarget->DrawBitmap(g_dropAnimationBitmap, destination, opacity,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    if (FAILED(g_d2dTarget->EndDraw())) {
+        if (g_gpuRenderer) RecoverRenderer(); else ReleaseD2DTarget();
+        return false;
+    }
+
+    if (g_gpuRenderer) return PresentGpuFrame();
+    SIZE size = {width, height};
+    POINT source = {};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    if (!UpdateLayeredWindow(g_overlay, nullptr, &origin, &size,
+            g_surface.dc, &source, 0, &blend, ULW_ALPHA)) return false;
+    SetWindowPos(g_overlay, HWND_TOPMOST, origin.x, origin.y, width, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return true;
 }
 
 void RenderGrid() {
@@ -972,10 +1129,6 @@ void RenderGrid() {
     if (generation != g_lastSceneGeneration) {
         g_lastSceneGeneration = generation;
         g_hasLastScene = false;
-        g_releaseOccupiedCells.clear();
-        g_releaseOccupiedItemCount = -1;
-        g_releaseOccupiedCacheTick = 0;
-        g_releaseOccupiedCacheValid = false;
     }
 
     if (g_alignToGridEnabled.load()) {
@@ -994,6 +1147,12 @@ void RenderGrid() {
     }
 
     UpdateTilt(cursor);
+
+    const float fitTolerance = 4.0f;
+    const float gridShiftY = static_cast<float>(
+        std::lround(g_pitchY * kGridVerticalOffsetCells));
+    std::vector<RECT> workAreas;
+    CollectDesktopWorkAreas(workAreas);
 
     const POINT anchorCenter = {
         cursor.x + g_iconOffset.x,
@@ -1014,49 +1173,7 @@ void RenderGrid() {
         targetCells.push_back({0, 0});
     }
 
-    std::vector<POINT> occupiedCells;
-    HWND listView = g_listView.load();
-    if (listView && IsWindow(listView)) {
-        const int itemCount = static_cast<int>(SendMessageW(
-            listView, LVM_GETITEMCOUNT, 0, 0));
-        const bool reuseReleasedCache = releasedAt && g_releaseOccupiedCacheValid &&
-            itemCount == g_releaseOccupiedItemCount &&
-            now - g_releaseOccupiedCacheTick < 100;
-        if (reuseReleasedCache) {
-            occupiedCells = g_releaseOccupiedCells;
-        } else {
-            occupiedCells.reserve(itemCount);
-            for (int index = 0; index < itemCount; ++index) {
-                const UINT state = static_cast<UINT>(SendMessageW(
-                    listView, LVM_GETITEMSTATE, index, LVIS_SELECTED));
-                if (state & LVIS_SELECTED) continue;
-
-                RECT itemRect = {};
-                itemRect.left = LVIR_ICON;
-                if (!SendMessageW(listView, LVM_GETITEMRECT, index,
-                                  reinterpret_cast<LPARAM>(&itemRect))) continue;
-
-                POINT center = {
-                    (itemRect.left + itemRect.right) / 2,
-                    (itemRect.top + itemRect.bottom) / 2
-                };
-                if (!ClientToScreen(listView, &center)) continue;
-
-                const int cellX = static_cast<int>(std::lround(
-                    static_cast<float>(center.x - g_baseCenter.x) / g_pitchX));
-                const int cellY = static_cast<int>(std::lround(
-                    static_cast<float>(center.y - g_baseCenter.y) / g_pitchY));
-                occupiedCells.push_back({cellX, cellY});
-            }
-            std::sort(occupiedCells.begin(), occupiedCells.end(), CellPointLess);
-            if (releasedAt) {
-                g_releaseOccupiedCells = occupiedCells;
-                g_releaseOccupiedItemCount = itemCount;
-                g_releaseOccupiedCacheTick = now;
-                g_releaseOccupiedCacheValid = true;
-            }
-        }
-    }
+    const std::vector<POINT>& occupiedCells = g_occupiedCells;
 
     if (g_targetAnimations.size() != targetCells.size()) {
         g_targetAnimations.resize(targetCells.size());
@@ -1110,13 +1227,16 @@ void RenderGrid() {
             g_dropTargets.assign(targetCells.size(), DropTarget());
             for (size_t i = 0; i < targetCells.size(); ++i) {
                 const POINT cell = targetCells[i];
-                const auto sameCell = [&cell](const POINT& other) {
-                    return other.x == cell.x && other.y == cell.y;
-                };
                 g_dropTargets[i].cell = cell;
+                const float destinationX = static_cast<float>(
+                    g_baseCenter.x + cell.x * g_pitchX);
+                const float destinationY = static_cast<float>(
+                    g_baseCenter.y - gridShiftY + cell.y * g_pitchY);
                 g_dropTargets[i].free =
-                    std::none_of(occupiedCells.begin(), occupiedCells.end(), sameCell) &&
-                    std::none_of(g_folderCells.begin(), g_folderCells.end(), sameCell);
+                    !ContainsCell(occupiedCells, cell.x, cell.y) &&
+                    !ContainsCell(g_folderCells, cell.x, cell.y) &&
+                    CellFitsWorkArea(workAreas, destinationX, destinationY,
+                                     g_itemBoundsOffset, fitTolerance);
             }
         } else if (g_dropTargets.size() == targetCells.size()) {
             for (size_t i = 0; i < targetCells.size(); ++i) {
@@ -1142,13 +1262,23 @@ void RenderGrid() {
 
     const int columns = maxCellX - minCellX + 1;
     const int rows = maxCellY - minCellY + 1;
-    const int surfaceWidth = columns * g_pitchX;
-    const int surfaceHeight = rows * g_pitchY;
+    int surfaceWidth = columns * g_pitchX;
+    int surfaceHeight = rows * g_pitchY;
     if (!g_overlay || !IsWindow(g_overlay)) return;
 
     if (g_gpuRenderer) {
-        if (static_cast<UINT>(surfaceWidth) > g_gpuMaxSurfaceDimension ||
-            static_cast<UINT>(surfaceHeight) > g_gpuMaxSurfaceDimension) {
+        surfaceOrigin = {
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN)
+        };
+        surfaceWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        surfaceHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        const uint64_t pixelCount = static_cast<uint64_t>(surfaceWidth) *
+                                    static_cast<uint64_t>(surfaceHeight);
+        if (surfaceWidth <= 0 || surfaceHeight <= 0 ||
+            static_cast<UINT>(surfaceWidth) > g_gpuMaxSurfaceDimension ||
+            static_cast<UINT>(surfaceHeight) > g_gpuMaxSurfaceDimension ||
+            pixelCount > kGpuSurfacePixelLimit) {
             InitializeFallbackRenderer();
             return;
         }
@@ -1180,12 +1310,6 @@ void RenderGrid() {
 
     // A cell is shown only if an icon placed there would fit the work area.
     // Independent of the animated square size, so visibility never flickers.
-    const float fitTolerance = 4.0f;
-    const float gridShiftY = static_cast<float>(
-        std::lround(g_pitchY * kGridVerticalOffsetCells));
-    std::vector<RECT> workAreas;
-    EnumDisplayMonitors(nullptr, nullptr, CollectWorkAreaProc,
-                        reinterpret_cast<LPARAM>(&workAreas));
 
     uint64_t sceneHash = 1469598103934665603ull;
     sceneHash = MixSceneHash(sceneHash, g_baseCenter.x);
@@ -1324,8 +1448,12 @@ void RenderGrid() {
             borderAlpha *= presence;
 
             const float halfSize = squareSize * 0.5f;
-            const float centerX = (column + 0.5f) * g_pitchX;
-            const float centerY = (row + 0.5f) * g_pitchY;
+            const float centerX = g_gpuRenderer
+                ? screenX - surfaceOrigin.x
+                : (column + 0.5f) * g_pitchX;
+            const float centerY = g_gpuRenderer
+                ? screenY - surfaceOrigin.y
+                : (row + 0.5f) * g_pitchY;
 
             const float radius = std::min(corner, squareSize * 0.25f);
             const D2D1_ROUNDED_RECT roundedRect = {
@@ -1364,16 +1492,12 @@ void RenderGrid() {
     }
 
     if (g_gpuRenderer) {
-        HRESULT hr = g_swapChain->Present(1, 0);
-        if (SUCCEEDED(hr)) hr = g_compositionDevice->Commit();
-        if (SUCCEEDED(hr) && !ShowGpuOverlay()) hr = E_FAIL;
-        if (FAILED(hr)) {
+        if (!PresentGpuFrame()) {
             RecoverRenderer();
         } else {
             g_lastSceneHash = sceneHash;
             g_hasLastScene = true;
             g_lastFrameWasAnimated = timedAnimationActive;
-            g_gpuRecoveryAttempted = false;
         }
         return;
     }
@@ -1395,11 +1519,23 @@ void RenderGrid() {
 }
 
 void StopDrag() {
+    HWND listView = g_listView.load();
+    if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
+    }
     g_dragActive = false;
+    g_dropAnimationActive.store(false);
+    if (g_dropAnimationBitmap) {
+        g_dropAnimationBitmap->Release();
+        g_dropAnimationBitmap = nullptr;
+    }
+    g_dropImagePixels.clear();
+    g_dropImageWidth = g_dropImageHeight = 0;
     g_alignToGridEnabled = false;
     g_whiteboardDrawn = false;
     g_draggedIconOffsets.clear();
     g_folderCells.clear();
+    g_occupiedCells.clear();
     g_targetAnimations.clear();
     g_lastCursorQpc = 0;
     g_tiltX.store(0.0f);
@@ -1482,18 +1618,20 @@ bool IsDesktopFolderItem(HWND listView, int index, IShellFolder* desktopFolder) 
 
 void CacheFolderCells(HWND listView, int draggedIndex) {
     g_folderCells.clear();
+    g_occupiedCells.clear();
     if (!listView || !IsWindow(listView)) return;
 
     IShellFolder* desktopFolder = nullptr;
-    if (FAILED(SHGetDesktopFolder(&desktopFolder)) || !desktopFolder) return;
+    SHGetDesktopFolder(&desktopFolder);
 
     const int itemCount = static_cast<int>(SendMessageW(
         listView, LVM_GETITEMCOUNT, 0, 0));
+    g_occupiedCells.reserve(itemCount);
+    g_folderCells.reserve(itemCount);
     for (int index = 0; index < itemCount; ++index) {
         const UINT state = static_cast<UINT>(SendMessageW(
             listView, LVM_GETITEMSTATE, index, LVIS_SELECTED));
         if ((state & LVIS_SELECTED) || index == draggedIndex) continue;
-        if (!IsDesktopFolderItem(listView, index, desktopFolder)) continue;
 
         RECT itemRect = {};
         itemRect.left = LVIR_ICON;
@@ -1510,10 +1648,15 @@ void CacheFolderCells(HWND listView, int draggedIndex) {
             static_cast<float>(center.x - g_baseCenter.x) / g_pitchX));
         const int cellY = static_cast<int>(std::lround(
             static_cast<float>(center.y - g_baseCenter.y) / g_pitchY));
-        g_folderCells.push_back({cellX, cellY});
+        const POINT cell = {cellX, cellY};
+        g_occupiedCells.push_back(cell);
+        if (desktopFolder && IsDesktopFolderItem(listView, index, desktopFolder)) {
+            g_folderCells.push_back(cell);
+        }
     }
 
-    desktopFolder->Release();
+    if (desktopFolder) desktopFolder->Release();
+    std::sort(g_occupiedCells.begin(), g_occupiedCells.end(), CellPointLess);
     std::sort(g_folderCells.begin(), g_folderCells.end(), CellPointLess);
 }
 
@@ -1558,6 +1701,51 @@ void FinishIconSettle() {
     }
 }
 
+void BeginDropAnimation() {
+    HWND listView = g_listView.load();
+    if (!listView || !IsWindow(listView)) return;
+
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    POINT clientCursor = cursor;
+    if (!ScreenToClient(listView, &clientCursor)) return;
+
+    LVHITTESTINFO hit = {};
+    hit.pt = clientCursor;
+    const int hitIndex = static_cast<int>(SendMessageW(
+        listView, LVM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)));
+    if (hitIndex < 0) return;
+
+    RECT iconRect = {};
+    iconRect.left = LVIR_ICON;
+    if (!SendMessageW(listView, LVM_GETITEMRECT, hitIndex,
+                      reinterpret_cast<LPARAM>(&iconRect))) return;
+    POINT targetCenter = {
+        (iconRect.left + iconRect.right) / 2,
+        (iconRect.top + iconRect.bottom) / 2
+    };
+    if (!ClientToScreen(listView, &targetCenter)) return;
+
+    // Use the folder cells cached at drag start to identify folder drops.
+    const int targetCellX = static_cast<int>(std::lround(
+        static_cast<float>(targetCenter.x - g_baseCenter.x) / g_pitchX));
+    const int targetCellY = static_cast<int>(std::lround(
+        static_cast<float>(targetCenter.y - g_baseCenter.y) / g_pitchY));
+    if (!ContainsCell(g_folderCells, targetCellX, targetCellY)) return;
+
+    // Suppress painting only. Never move the ListView item: Explorer's desktop
+    // auto-arrange would otherwise relocate it and push neighboring icons around.
+    const int currentItemCount = static_cast<int>(
+        SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0));
+    if (currentItemCount == g_dragItemCount && !g_draggedItemIndices.empty()) {
+        g_suppressedDesktopIndices = g_draggedItemIndices;
+        g_suppressedItemCount = currentItemCount;
+        g_hideDroppedItems.store(true);
+        RedrawWindow(listView, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
+}
+
 // Called on the shell thread right after the drop returned, before anything repaints.
 void BeginIconSettle() {
     HWND listView = g_listView.load();
@@ -1565,8 +1753,30 @@ void BeginIconSettle() {
     FinishIconSettle();
     if (GetWindowLongPtrW(listView, GWL_STYLE) & LVS_AUTOARRANGE) return; // layout is not ours
     if (g_draggedItemIndices.size() != g_draggedIconOffsets.size()) return;
-    // Dropped into a folder / the recycle bin / an app: icons left the desktop and the
-    // indices no longer mean what they did, so leave everything to Explorer.
+
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    HWND dropWindow = WindowFromPoint(cursor);
+    HWND defView = g_defView.load();
+    const bool droppedOnDesktop = dropWindow == listView || IsChild(listView, dropWindow) ||
+        (defView && (dropWindow == defView || IsChild(defView, dropWindow)));
+    if (!droppedOnDesktop) return;
+
+    POINT clientCursor = cursor;
+    if (ScreenToClient(listView, &clientCursor)) {
+        LVHITTESTINFO hit = {};
+        hit.pt = clientCursor;
+        const int hitIndex = static_cast<int>(SendMessageW(
+            listView, LVM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)));
+        if (hitIndex >= 0 && ContainsCell(g_folderCells,
+                static_cast<int>(std::lround(static_cast<float>(cursor.x - g_baseCenter.x) / g_pitchX)),
+                static_cast<int>(std::lround(static_cast<float>(cursor.y - g_baseCenter.y) / g_pitchY)))) {
+            return;
+        }
+    }
+
+    // A folder/app drop can update the desktop list asynchronously. Recheck the
+    // item count only after confirming that the pointer is over the desktop view.
     if (static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0)) != g_dragItemCount) return;
 
     std::vector<DropTarget> targets;
@@ -1576,11 +1786,8 @@ void BeginIconSettle() {
     const bool haveTargets = targets.size() == g_draggedItemIndices.size();
     const int gridShiftY = static_cast<int>(std::lround(g_pitchY * kGridVerticalOffsetCells));
     std::vector<RECT> workAreas;
-    EnumDisplayMonitors(nullptr, nullptr, CollectWorkAreaProc,
-                        reinterpret_cast<LPARAM>(&workAreas));
+    CollectDesktopWorkAreas(workAreas);
 
-    POINT cursor = {};
-    GetCursorPos(&cursor);
     const POINT anchor = {cursor.x + g_iconOffset.x, cursor.y + g_iconOffset.y};
 
     std::vector<IconSettle> settles;
@@ -1729,6 +1936,9 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
     g_iconOffset = {anchorCenter.x - cursor.x, anchorCenter.y - cursor.y};
     g_draggedIconOffsets.clear();
     g_draggedItemIndices.clear();
+    g_hideDroppedItems.store(false);
+    g_suppressedDesktopIndices.clear();
+    g_suppressedItemCount = 0;
     AcquireSRWLockExclusive(&g_dropTargetLock);
     g_dropTargets.clear();
     ReleaseSRWLockExclusive(&g_dropTargetLock);
@@ -1762,6 +1972,9 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
 
     ResetTilt(cursor);
     g_dragGeneration.fetch_add(1);
+    g_dropAnimationActive.store(false);
+    g_dropImagePixels.clear();
+    g_dropImageWidth = g_dropImageHeight = 0;
 
     g_baseCenter = GetDesktopGridOrigin(listView, anchorCenter);
     g_baseCenter.y += static_cast<LONG>(std::lround(g_pitchY * kGridVerticalOffsetCells));
@@ -1771,16 +1984,43 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
     g_dropFinished = false;
     g_dragStartTick = GetTickCount64();
     g_dragActive = true;
+    if (g_dragImageMessage && !g_dragImageListViewSubclassed.load()) {
+        g_dragImageListViewSubclassed.store(WindhawkUtils::SetWindowSubclassFromAnyThread(
+            listView, DragImageSubclassProc, kDragImageSubclassId));
+    }
 }
 
 LRESULT CALLBACK DefViewSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                                      LPARAM lParam, DWORD_PTR refData) {
-    if (message == WM_NOTIFY) {
+    if (message == WM_NOTIFY && lParam) {
         const NMHDR* header = reinterpret_cast<const NMHDR*>(lParam);
         HWND listView = g_listView.load();
-        if (header && listView && header->hwndFrom == listView &&
-            (header->code == LVN_BEGINDRAG || header->code == LVN_BEGINRDRAG)) {
-            BeginDrag(listView, reinterpret_cast<const NMLISTVIEW*>(lParam));
+        if (header && listView && header->hwndFrom == listView) {
+            if (header->code == NM_CUSTOMDRAW && g_hideDroppedItems.load()) {
+                NMLVCUSTOMDRAW* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    return CDRF_NOTIFYITEMDRAW;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    const int itemCount = static_cast<int>(SendMessageW(
+                        listView, LVM_GETITEMCOUNT, 0, 0));
+                    if (itemCount != g_suppressedItemCount) {
+                        g_hideDroppedItems.store(false);
+                        g_suppressedDesktopIndices.clear();
+                        g_suppressedItemCount = 0;
+                    } else {
+                        const int index = static_cast<int>(draw->nmcd.dwItemSpec);
+                        if (std::find(g_suppressedDesktopIndices.begin(),
+                                      g_suppressedDesktopIndices.end(), index) !=
+                            g_suppressedDesktopIndices.end()) {
+                            return CDRF_SKIPDEFAULT;
+                        }
+                    }
+                }
+            }
+            if (header->code == LVN_BEGINDRAG || header->code == LVN_BEGINRDRAG) {
+                BeginDrag(listView, reinterpret_cast<const NMLISTVIEW*>(lParam));
+            }
         }
     }
     return DefSubclassProc(hwnd, message, wParam, lParam);
@@ -1923,6 +2163,10 @@ bool TransformShellDragBitmap(SHDRAGIMAGE* dragImage, float tiltX, float tiltY) 
         cache.height = height;
         cache.dirty = false;
         cache.valid = true;
+        g_dropImagePixels = cache.original;
+        g_dropImageWidth = width;
+        g_dropImageHeight = height;
+        g_dropImageOffset = dragImage->ptOffset;
     }
 
     // Nothing to do while resting, unless an earlier frame left a tilt in the bitmap.
@@ -1967,14 +2211,20 @@ LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-// A real drop keeps the overlay alive so the settle animations can play (the render
-// thread ends the drag when they are done); a cancelled drag is torn down immediately.
+// A real drop is handled before the desktop refreshes; a cancelled drag is torn down immediately.
 // The drop effect is NOT checked: moving icons inside the desktop is handled by the
 // view itself, which typically reports DROPEFFECT_NONE even though the drop worked.
 void FinishDrag(HRESULT result) {
     if (!g_dragActive.load()) return;
     if (result == DRAGDROP_S_DROP) {
-        if (!g_dropFinished.exchange(true)) BeginIconSettle(); // both hooks may report it
+        if (!g_dropFinished.exchange(true)) {
+            BeginDropAnimation();
+            BeginIconSettle(); // both hooks may report it
+            HWND listView = g_listView.load();
+            if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
+                WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
+            }
+        }
     } else {
         StopDrag();
     }
@@ -2047,7 +2297,9 @@ DWORD WINAPI RenderThread(LPVOID) {
             }
 
             if (g_dragActive.load()) {
-                RenderGrid();
+                if (!g_dropAnimationActive.load() || !RenderDropAnimation(now)) {
+                    if (!g_dropAnimationActive.load()) RenderGrid();
+                }
                 const ULONGLONG elapsed = GetTickCount64() - now;
                 if (elapsed < static_cast<ULONGLONG>(kFrameIntervalMs)) {
                     Sleep(static_cast<DWORD>(kFrameIntervalMs - elapsed));
@@ -2060,7 +2312,23 @@ DWORD WINAPI RenderThread(LPVOID) {
         Sleep(20);
     }
 
+    if (g_iconSettleActive.load()) {
+        UpdateIconSettle(g_iconSettleStart + kIconSettleMs);
+    }
     HideOverlay();
+    ReleaseGpuResources();
+    DestroyOverlay();
+    if (g_d2dFactory) {
+        g_d2dFactory->Release();
+        g_d2dFactory = nullptr;
+    }
+    if (g_d2dFactory1) {
+        g_d2dFactory1->Release();
+        g_d2dFactory1 = nullptr;
+    }
+    g_surface.Destroy();
+    g_surfaceWidth = 0;
+    g_surfaceHeight = 0;
     return 0;
 }
 
@@ -2103,8 +2371,6 @@ void Wh_ModAfterInit() {
 void Wh_ModUninit() {
     g_running = false;
     g_dragActive = false;
-    g_draggedIconOffsets.clear();
-    g_targetAnimations.clear();
     g_dragImageMessage = 0;
 
     if (g_shDoDragDropTarget) {
@@ -2119,35 +2385,19 @@ void Wh_ModUninit() {
     }
 
     if (g_worker) {
-        WaitForSingleObject(g_worker, 3000);
+        WaitForSingleObject(g_worker, INFINITE);
         CloseHandle(g_worker);
         g_worker = nullptr;
     }
 
-    FinishIconSettle(); // leave icons exactly where Explorer put them
+    g_draggedIconOffsets.clear();
+    g_folderCells.clear();
+    g_occupiedCells.clear();
+    g_targetAnimations.clear();
 
     HWND defView = g_defView.exchange(nullptr);
     if (defView && IsWindow(defView)) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(defView, DefViewSubclassProc);
     }
 
-    if (g_overlay) {
-        DestroyWindow(g_overlay);
-        g_overlay = nullptr;
-    }
-
-    ReleaseGpuResources();
-    DestroyOverlay();
-    if (g_d2dFactory) {
-        g_d2dFactory->Release();
-        g_d2dFactory = nullptr;
-    }
-    if (g_d2dFactory1) {
-        g_d2dFactory1->Release();
-        g_d2dFactory1 = nullptr;
-    }
-
-    g_surface.Destroy();
-    g_surfaceWidth = 0;
-    g_surfaceHeight = 0;
 }
