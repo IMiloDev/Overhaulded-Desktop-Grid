@@ -46,12 +46,17 @@ Subtle visual details that give the desktop a more refined appearance.
 ---
 
 ## Preview
+
+<p align="center">
+  <img src="assets/Icon_Drag.webp" alt="Desktop Grid preview" width="850">
+</p>
+
 <p align="center">
   <strong>Icon Dragging</strong>
 </p>
 
 <p align="center">
-  <img src="assets/Icon_Drag.webp" alt="Desktop Grid preview" width="850">
+  <img src="assets/Colorsheme.png" alt="Color Scheme preview" width="120">
 </p>
 
 <p align="center">
@@ -64,9 +69,6 @@ Subtle visual details that give the desktop a more refined appearance.
   🟦: Occupied cell by another stuff.
 </p>
 
-<p align="center">
-  <img src="assets/Colorsheme.png" alt="Icon Settling preview" width="850">
-</p>
 ---
 
 ## License
