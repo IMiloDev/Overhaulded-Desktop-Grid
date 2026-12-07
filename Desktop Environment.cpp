@@ -1,0 +1,2148 @@
+// ==WindhawkMod==
+// @id              overhaulded-desktop-grid
+// @name            Overhaulded Desktop Grid
+// @description     Full-desktop invisible grid with proximity-based drop-cell illumination
+// @version         1.0.0
+// @author          Overhaulded
+// @include         explorer.exe
+// @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -lshell32
+// ==/WindhawkMod==
+
+#include <windhawk_utils.h>
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <d2d1.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
+#include <ole2.h>
+#include <shlobj.h>
+
+#ifndef ABM_GETAUTOHIDEBAREX
+#define ABM_GETAUTOHIDEBAREX 0x0000000B
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <climits>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+constexpr UINT_PTR kSubclassId = 0x4F444747;
+constexpr int kFrameIntervalMs = 16;
+constexpr float kVisibleRadiusCells = 3.25f * 0.93f * 0.95f;
+constexpr int kVisibleRadiusBounds = 3;
+constexpr float kCornerScale = 0.23f;
+constexpr float kBorderScale = 1.35f;
+constexpr float kGridVerticalOffsetCells = 0.08f;
+constexpr float kTargetHysteresisPixels = 5.0f;
+
+// Drag-image tilt physics (see TiltPhysics).
+constexpr float kTiltMaxDegrees = 10.0f;       // hard ceiling of the effect
+constexpr float kTiltVelocityRefPxPerSec = 1600.0f; // speed that gives ~76% of max tilt
+constexpr float kTiltVelocityTauSec = 0.04f;   // cursor velocity low-pass
+constexpr float kTiltStiffness = 170.0f;       // spring k  (omega ~ 13 rad/s)
+constexpr float kTiltDamping = 24.0f;          // damping c (zeta ~ 0.92, no ringing)
+constexpr float kTiltIdentityDegrees = 0.05f; // below this the bitmap is left untouched
+
+// Pick-up / drop animations of the grid.
+constexpr float kAppearMs = 200.0f;        // fade/scale-in of one cell on pick-up
+constexpr float kAppearStaggerMs = 40.0f;  // extra delay per cell of distance from the icon
+constexpr float kSettleMs = 300.0f;        // drop: target cell presses into place, grid fades
+constexpr float kIconSettleMs = 260.0f;    // drop: real icons glide into their cell
+constexpr ULONGLONG kReleaseHoldMs = 350;  // overlay lifetime after release (> both settles)
+
+struct Dib {
+    HBITMAP bitmap = nullptr;
+    HDC dc = nullptr;
+    void* bits = nullptr;
+    int width = 0;
+    int height = 0;
+
+    bool Create(int w, int h) {
+        Destroy();
+        width = w;
+        height = h;
+
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        HDC screen = GetDC(nullptr);
+        bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(nullptr, screen);
+        if (!bitmap || !bits) {
+            Destroy();
+            return false;
+        }
+
+        dc = CreateCompatibleDC(nullptr);
+        if (!dc) {
+            Destroy();
+            return false;
+        }
+        SelectObject(dc, bitmap);
+        return true;
+    }
+
+    void Destroy() {
+        if (dc) DeleteDC(dc);
+        if (bitmap) DeleteObject(bitmap);
+        bitmap = nullptr;
+        dc = nullptr;
+        bits = nullptr;
+        width = height = 0;
+    }
+};
+
+std::atomic<HWND> g_defView{nullptr};
+std::atomic<HWND> g_listView{nullptr};
+std::atomic<bool> g_dragActive{false};
+std::atomic<bool> g_running{true};
+std::atomic<int> g_dragButton{VK_LBUTTON};
+std::atomic<ULONGLONG> g_releaseTick{0};
+std::atomic<bool> g_alignToGridEnabled{false};
+std::atomic<bool> g_whiteboardDrawn{false};
+
+HANDLE g_worker = nullptr;
+HWND g_overlay = nullptr;
+Dib g_surface;
+int g_surfaceWidth = 0;
+int g_surfaceHeight = 0;
+POINT g_whiteboardOrigin = {};
+int g_whiteboardWidth = 0;
+int g_whiteboardHeight = 0;
+std::vector<RECT> g_whiteboardWorkAreas;
+ULONGLONG g_whiteboardAreaCheckTick = 0;
+
+ID2D1Factory* g_d2dFactory = nullptr;
+ID2D1Factory1* g_d2dFactory1 = nullptr;
+ID2D1RenderTarget* g_d2dTarget = nullptr;
+ID2D1DCRenderTarget* g_d2dDcTarget = nullptr;
+ID2D1Device* g_d2dDevice = nullptr;
+ID2D1DeviceContext* g_d2dContext = nullptr;
+ID2D1Bitmap1* g_gpuTargetBitmap = nullptr;
+ID3D11Device* g_d3dDevice = nullptr;
+ID3D11DeviceContext* g_d3dContext = nullptr;
+IDXGISwapChain1* g_swapChain = nullptr;
+IDCompositionDevice* g_compositionDevice = nullptr;
+IDCompositionTarget* g_compositionTarget = nullptr;
+IDCompositionVisual* g_compositionVisual = nullptr;
+ID2D1SolidColorBrush* g_fillBrush = nullptr;
+ID2D1SolidColorBrush* g_borderBrush = nullptr;
+bool g_gpuRenderer = false;
+int g_gpuSurfaceWidth = 0;
+int g_gpuSurfaceHeight = 0;
+UINT g_gpuMaxSurfaceDimension = 0;
+bool g_gpuRecoveryAttempted = false;
+bool g_hasLastScene = false;
+bool g_lastFrameWasAnimated = false;
+uint64_t g_lastSceneHash = 0;
+unsigned g_lastSceneGeneration = 0;
+std::vector<POINT> g_releaseOccupiedCells;
+int g_releaseOccupiedItemCount = -1;
+ULONGLONG g_releaseOccupiedCacheTick = 0;
+bool g_releaseOccupiedCacheValid = false;
+POINT g_lastOverlayOrigin = {};
+int g_lastOverlayWidth = 0;
+int g_lastOverlayHeight = 0;
+bool g_overlayPositionValid = false;
+
+uint64_t MixSceneHash(uint64_t hash, int64_t value) {
+    hash ^= static_cast<uint64_t>(value);
+    hash *= 1099511628211ull;
+    return hash;
+}
+
+bool PositionGpuOverlay(POINT origin, int width, int height) {
+    if (!g_overlay || !IsWindow(g_overlay)) return false;
+    const bool visible = IsWindowVisible(g_overlay) != FALSE;
+    if (g_overlayPositionValid && visible &&
+        g_lastOverlayOrigin.x == origin.x && g_lastOverlayOrigin.y == origin.y &&
+        g_lastOverlayWidth == width && g_lastOverlayHeight == height) {
+        return true;
+    }
+    if (!SetWindowPos(g_overlay, HWND_TOPMOST, origin.x, origin.y, width, height,
+            SWP_NOACTIVATE)) return false;
+    g_lastOverlayOrigin = origin;
+    g_lastOverlayWidth = width;
+    g_lastOverlayHeight = height;
+    g_overlayPositionValid = true;
+    return true;
+}
+
+bool ShowGpuOverlay() {
+    if (!g_overlay || !IsWindow(g_overlay)) return false;
+    if (IsWindowVisible(g_overlay)) return true;
+    return SetWindowPos(g_overlay, HWND_TOPMOST,
+        g_lastOverlayOrigin.x, g_lastOverlayOrigin.y,
+        g_lastOverlayWidth, g_lastOverlayHeight,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE;
+}
+
+bool EnsureD2DFactory() {
+    if (g_d2dFactory) return true;
+
+    HRESULT hr = D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        __uuidof(ID2D1Factory1),
+        nullptr,
+        reinterpret_cast<void**>(&g_d2dFactory1));
+    if (SUCCEEDED(hr) && g_d2dFactory1) {
+        g_d2dFactory = g_d2dFactory1;
+        g_d2dFactory->AddRef();
+        return true;
+    }
+
+    hr = D2D1CreateFactory(
+        D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        __uuidof(ID2D1Factory),
+        nullptr,
+        reinterpret_cast<void**>(&g_d2dFactory));
+    return SUCCEEDED(hr) && g_d2dFactory;
+}
+
+bool EnsureD2DResources() {
+    if (!EnsureD2DFactory()) return false;
+
+    if (!g_d2dDcTarget) {
+        const D2D1_RENDER_TARGET_PROPERTIES properties = {
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED},
+            96.0f,
+            96.0f,
+            D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+            D2D1_FEATURE_LEVEL_DEFAULT
+        };
+
+        HRESULT hr = g_d2dFactory->CreateDCRenderTarget(
+            &properties, &g_d2dDcTarget);
+        if (FAILED(hr)) return false;
+        g_d2dTarget = g_d2dDcTarget;
+        g_d2dTarget->AddRef();
+    }
+
+    if (!g_fillBrush) {
+        HRESULT hr = g_d2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_fillBrush);
+        if (FAILED(hr)) return false;
+    }
+
+    if (!g_borderBrush) {
+        HRESULT hr = g_d2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_borderBrush);
+        if (FAILED(hr)) return false;
+    }
+
+    return true;
+}
+
+void ReleaseD2DTarget() {
+    if (g_fillBrush) {
+        g_fillBrush->Release();
+        g_fillBrush = nullptr;
+    }
+    if (g_borderBrush) {
+        g_borderBrush->Release();
+        g_borderBrush = nullptr;
+    }
+    if (g_d2dTarget) {
+        g_d2dTarget->Release();
+        g_d2dTarget = nullptr;
+    }
+    if (g_d2dDcTarget) {
+        g_d2dDcTarget->Release();
+        g_d2dDcTarget = nullptr;
+    }
+}
+
+bool CreateOverlay(bool gpuComposition) {
+    if (g_overlay && IsWindow(g_overlay)) return true;
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"OverhauldedDesktopGridOverlay";
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    const DWORD exStyle = WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+        (gpuComposition ? WS_EX_NOREDIRECTIONBITMAP : WS_EX_LAYERED);
+    g_overlay = CreateWindowExW(
+        exStyle, wc.lpszClassName, L"", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+    g_overlayPositionValid = false;
+    return g_overlay != nullptr;
+}
+
+void DestroyOverlay() {
+    if (g_overlay && IsWindow(g_overlay)) DestroyWindow(g_overlay);
+    g_overlay = nullptr;
+}
+
+void ReleaseGpuResources() {
+    if (g_d2dContext) g_d2dContext->SetTarget(nullptr);
+    if (g_gpuTargetBitmap) {
+        g_gpuTargetBitmap->Release();
+        g_gpuTargetBitmap = nullptr;
+    }
+    ReleaseD2DTarget();
+    if (g_compositionVisual) {
+        g_compositionVisual->Release();
+        g_compositionVisual = nullptr;
+    }
+    if (g_compositionTarget) {
+        g_compositionTarget->Release();
+        g_compositionTarget = nullptr;
+    }
+    if (g_compositionDevice) {
+        g_compositionDevice->Release();
+        g_compositionDevice = nullptr;
+    }
+    if (g_swapChain) {
+        g_swapChain->Release();
+        g_swapChain = nullptr;
+    }
+    if (g_d2dContext) {
+        g_d2dContext->Release();
+        g_d2dContext = nullptr;
+    }
+    if (g_d2dDevice) {
+        g_d2dDevice->Release();
+        g_d2dDevice = nullptr;
+    }
+    if (g_d3dContext) {
+        g_d3dContext->ClearState();
+        g_d3dContext->Release();
+        g_d3dContext = nullptr;
+    }
+    if (g_d3dDevice) {
+        g_d3dDevice->Release();
+        g_d3dDevice = nullptr;
+    }
+    g_gpuRenderer = false;
+    g_gpuSurfaceWidth = 0;
+    g_gpuSurfaceHeight = 0;
+    g_gpuMaxSurfaceDimension = 0;
+    g_overlayPositionValid = false;
+    g_hasLastScene = false;
+    g_lastFrameWasAnimated = false;
+}
+
+bool InitializeGpuRenderer() {
+    if (!CreateOverlay(true)) return false;
+
+    const D3D_FEATURE_LEVEL requestedLevels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0
+    };
+    D3D_FEATURE_LEVEL obtainedLevel = D3D_FEATURE_LEVEL_10_0;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+        requestedLevels, ARRAYSIZE(requestedLevels), D3D11_SDK_VERSION,
+        &g_d3dDevice, &obtainedLevel, &g_d3dContext);
+    if (hr == E_INVALIDARG) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            requestedLevels + 1, ARRAYSIZE(requestedLevels) - 1,
+            D3D11_SDK_VERSION, &g_d3dDevice, &obtainedLevel, &g_d3dContext);
+    }
+    if (FAILED(hr)) return false;
+    g_gpuMaxSurfaceDimension = obtainedLevel >= D3D_FEATURE_LEVEL_11_0
+        ? 16384u : 8192u;
+
+    if (!g_d2dFactory1) {
+        hr = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory1), nullptr,
+            reinterpret_cast<void**>(&g_d2dFactory1));
+        if (FAILED(hr) || !g_d2dFactory1) return false;
+        g_d2dFactory = g_d2dFactory1;
+        g_d2dFactory->AddRef();
+    }
+
+    IDXGIDevice* dxgiDevice = nullptr;
+    hr = g_d3dDevice->QueryInterface(__uuidof(IDXGIDevice),
+                                     reinterpret_cast<void**>(&dxgiDevice));
+    if (FAILED(hr)) return false;
+    hr = g_d2dFactory1->CreateDevice(dxgiDevice, &g_d2dDevice);
+    if (SUCCEEDED(hr)) {
+        hr = g_d2dDevice->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_d2dContext);
+    }
+    if (FAILED(hr)) {
+        dxgiDevice->Release();
+        return false;
+    }
+    g_d2dContext->SetDpi(96.0f, 96.0f);
+
+    hr = DCompositionCreateDevice(
+        dxgiDevice, __uuidof(IDCompositionDevice),
+        reinterpret_cast<void**>(&g_compositionDevice));
+    if (FAILED(hr)) {
+        dxgiDevice->Release();
+        return false;
+    }
+
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIFactory2* dxgiFactory = nullptr;
+    hr = dxgiDevice->GetAdapter(&adapter);
+    if (SUCCEEDED(hr)) {
+        hr = adapter->GetParent(__uuidof(IDXGIFactory2),
+                                reinterpret_cast<void**>(&dxgiFactory));
+    }
+    if (adapter) adapter->Release();
+    if (FAILED(hr) || !dxgiFactory) {
+        dxgiDevice->Release();
+        return false;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 swapDesc = {};
+    swapDesc.Width = 1;
+    swapDesc.Height = 1;
+    swapDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    swapDesc.Stereo = FALSE;
+    swapDesc.SampleDesc.Count = 1;
+    swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapDesc.BufferCount = 2;
+    swapDesc.Scaling = DXGI_SCALING_STRETCH;
+    swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    swapDesc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    hr = dxgiFactory->CreateSwapChainForComposition(
+        g_d3dDevice, &swapDesc, nullptr, &g_swapChain);
+    dxgiFactory->Release();
+    if (FAILED(hr)) {
+        dxgiDevice->Release();
+        return false;
+    }
+
+    hr = g_compositionDevice->CreateTargetForHwnd(
+        g_overlay, TRUE, &g_compositionTarget);
+    if (SUCCEEDED(hr)) hr = g_compositionDevice->CreateVisual(&g_compositionVisual);
+    if (SUCCEEDED(hr)) hr = g_compositionVisual->SetContent(g_swapChain);
+    if (SUCCEEDED(hr)) hr = g_compositionTarget->SetRoot(g_compositionVisual);
+    if (SUCCEEDED(hr)) hr = g_compositionDevice->Commit();
+    dxgiDevice->Release();
+    if (FAILED(hr)) return false;
+
+    g_d2dTarget = g_d2dContext;
+    g_d2dTarget->AddRef();
+    hr = g_d2dTarget->CreateSolidColorBrush(
+        D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_fillBrush);
+    if (SUCCEEDED(hr)) {
+        hr = g_d2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_borderBrush);
+    }
+    if (FAILED(hr)) return false;
+
+    g_gpuRenderer = true;
+    return true;
+}
+
+bool EnsureGpuSurface(int width, int height) {
+    width = std::max(1, width);
+    height = std::max(1, height);
+    if (width == g_gpuSurfaceWidth && height == g_gpuSurfaceHeight &&
+        g_gpuTargetBitmap) return true;
+
+    if (g_d2dContext) g_d2dContext->SetTarget(nullptr);
+    if (g_gpuTargetBitmap) {
+        g_gpuTargetBitmap->Release();
+        g_gpuTargetBitmap = nullptr;
+    }
+
+    HRESULT hr = g_swapChain->ResizeBuffers(
+        0, static_cast<UINT>(width), static_cast<UINT>(height),
+        DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) return false;
+
+    IDXGISurface* surface = nullptr;
+    hr = g_swapChain->GetBuffer(0, __uuidof(IDXGISurface),
+                                reinterpret_cast<void**>(&surface));
+    if (FAILED(hr)) return false;
+
+    D2D1_BITMAP_PROPERTIES1 bitmapProperties = {};
+    bitmapProperties.pixelFormat = D2D1::PixelFormat(
+        DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    bitmapProperties.dpiX = 96.0f;
+    bitmapProperties.dpiY = 96.0f;
+    bitmapProperties.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET |
+                                     D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    hr = g_d2dContext->CreateBitmapFromDxgiSurface(
+        surface, &bitmapProperties, &g_gpuTargetBitmap);
+    surface->Release();
+    if (FAILED(hr)) return false;
+
+    g_d2dContext->SetTarget(g_gpuTargetBitmap);
+    g_gpuSurfaceWidth = width;
+    g_gpuSurfaceHeight = height;
+    return true;
+}
+
+bool InitializeFallbackRenderer() {
+    ReleaseGpuResources();
+    DestroyOverlay();
+    g_surface.Destroy();
+    g_surfaceWidth = 0;
+    g_surfaceHeight = 0;
+    g_hasLastScene = false;
+    g_lastFrameWasAnimated = false;
+    return CreateOverlay(false) && EnsureD2DResources();
+}
+
+bool InitializeRenderer() {
+    DestroyOverlay();
+    return InitializeFallbackRenderer();
+}
+
+void RecoverRenderer() {
+    InitializeFallbackRenderer();
+}
+
+POINT g_iconOffset = {};
+POINT g_baseCenter = {};
+std::vector<POINT> g_draggedIconOffsets;
+std::vector<int> g_draggedItemIndices; // listview index of each entry above
+int g_dragItemCount = 0;               // listview item count when the drag began
+
+// The cell each dragged icon was highlighted for in the last frame before release.
+// The icon is finally placed exactly there, so what you see is what you get.
+struct DropTarget {
+    POINT cell = {};
+    bool free = false; // empty, non-folder cell: safe to place the icon on it
+};
+SRWLOCK g_dropTargetLock = SRWLOCK_INIT;
+std::vector<DropTarget> g_dropTargets;
+std::vector<POINT> g_folderCells;
+
+// Extent of one desktop item (icon + label) relative to its icon centre, captured in
+// BeginDrag. This is the rectangle Explorer requires to fit the work area.
+RECT g_itemBoundsOffset = {-48, -48, 48, 48};
+POINT g_lastCursor = {};
+LONGLONG g_lastCursorQpc = 0;
+// Written by the render thread, read by the DI_GETDRAGIMAGE handler on the shell
+// thread. Degrees: g_tiltX follows vertical motion, g_tiltY horizontal motion.
+std::atomic<float> g_tiltX{0.0f};
+std::atomic<float> g_tiltY{0.0f};
+// Bumped on every BeginDrag so the drag-bitmap cache never outlives its drag.
+std::atomic<unsigned> g_dragGeneration{0};
+UINT g_dragImageMessage = 0;
+ULONGLONG g_dragStartTick = 0;         // BeginDrag time, drives the pick-up animation
+POINT g_releaseCursor = {};            // cursor at release, so the drop cell stays put
+std::atomic<bool> g_dropFinished{false}; // DoDragDrop returned with a real drop
+
+struct TargetAnimation {
+    int cellX = INT_MIN;
+    int cellY = INT_MIN;
+    ULONGLONG started = 0;
+};
+
+std::vector<TargetAnimation> g_targetAnimations;
+int g_pitchX = 96;
+int g_pitchY = 96;
+int g_iconWidth = 48;
+int g_iconHeight = 48;
+
+using DoDragDrop_t = HRESULT(WINAPI*)(IDataObject*, IDropSource*, DWORD, DWORD*);
+using SHDoDragDrop_t = HRESULT(WINAPI*)(HWND, IDataObject*, IDropSource*, DWORD, DWORD*);
+DoDragDrop_t DoDragDrop_Original = nullptr;
+SHDoDragDrop_t SHDoDragDrop_Original = nullptr;
+void* g_doDragDropTarget = nullptr;
+void* g_shDoDragDropTarget = nullptr;
+constexpr UINT_PTR kDragImageSubclassId = 0x4F444748;
+
+bool FindDesktopViews(HWND* defView, HWND* listView) {
+    *defView = nullptr;
+    *listView = nullptr;
+
+    HWND shell = GetShellWindow();
+    HWND dv = shell ? FindWindowExW(shell, nullptr, L"SHELLDLL_DefView", nullptr) : nullptr;
+    if (!dv) {
+        HWND worker = nullptr;
+        while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
+            dv = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+            if (dv) break;
+        }
+    }
+    if (!dv) return false;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(dv, &pid);
+    if (pid != GetCurrentProcessId()) return false;
+
+    HWND lv = FindWindowExW(dv, nullptr, L"SysListView32", nullptr);
+    if (!lv) return false;
+
+    *defView = dv;
+    *listView = lv;
+    return true;
+}
+
+bool EnsureSurface(int width, int height) {
+    width = std::max(1, width);
+    height = std::max(1, height);
+    if (width == g_surfaceWidth && height == g_surfaceHeight && g_surface.bits) return true;
+    if (!g_surface.Create(width, height)) return false;
+    g_surfaceWidth = width;
+    g_surfaceHeight = height;
+    return true;
+}
+
+void HideOverlay() {
+    if (g_overlay && IsWindowVisible(g_overlay)) ShowWindow(g_overlay, SW_HIDE);
+}
+
+float SmoothStep(float value) {
+    value = std::clamp(value, 0.0f, 1.0f);
+    return value * value * (3.0f - 2.0f * value);
+}
+
+// Light-object response to cursor motion: the cursor velocity is low-pass
+// filtered and mapped (tanh, so it saturates) to a target angle; the angle then
+// follows that target through a critically-damped spring. That gives a small lag,
+// a gradual return to neutral and no oscillation.
+struct TiltPhysics {
+    float velX = 0.0f, velY = 0.0f;     // smoothed cursor velocity, px/s
+    float angleX = 0.0f, angleY = 0.0f; // degrees
+    float spinX = 0.0f, spinY = 0.0f;   // deg/s
+
+    void Reset() { *this = TiltPhysics(); }
+
+    static void Integrate(float& angle, float& spin, float target, float h) {
+        const float accel = kTiltStiffness * (target - angle) - kTiltDamping * spin;
+        spin += accel * h;   // semi-implicit Euler: stable at these frequencies
+        angle += spin * h;
+    }
+
+    // dx/dy: cursor displacement in pixels over dt seconds.
+    void Step(float dx, float dy, float dt) {
+        if (dt <= 0.0f) return;
+        const float blend = 1.0f - std::exp(-dt / kTiltVelocityTauSec);
+        velX += (dx / dt - velX) * blend;
+        velY += (dy / dt - velY) * blend;
+
+        // Moving right leans right (negative shear), moving down -> positive tiltX.
+        const float targetY = -kTiltMaxDegrees * std::tanh(velX / kTiltVelocityRefPxPerSec);
+        const float targetX =  kTiltMaxDegrees * std::tanh(velY / kTiltVelocityRefPxPerSec);
+
+        const float stepDt = std::min(dt, 0.05f); // a stalled frame must not blow up the spring
+        const int steps = std::max(1, static_cast<int>(std::ceil(stepDt / 0.008f)));
+        const float h = stepDt / steps;
+        for (int i = 0; i < steps; ++i) {
+            Integrate(angleX, spinX, targetX, h);
+            Integrate(angleY, spinY, targetY, h);
+        }
+
+        // Settle exactly at rest instead of drifting forever.
+        if (std::fabs(velX) < 1.0f) velX = 0.0f;
+        if (std::fabs(velY) < 1.0f) velY = 0.0f;
+        if (std::fabs(targetX) < 0.02f && std::fabs(angleX) < 0.02f && std::fabs(spinX) < 0.2f)
+            angleX = spinX = 0.0f;
+        if (std::fabs(targetY) < 0.02f && std::fabs(angleY) < 0.02f && std::fabs(spinY) < 0.2f)
+            angleY = spinY = 0.0f;
+    }
+};
+
+TiltPhysics g_tilt; // render thread only
+
+void ResetTilt(POINT cursor) {
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    g_lastCursor = cursor;
+    g_lastCursorQpc = now.QuadPart;
+    g_tilt.Reset();
+    g_tiltX.store(0.0f);
+    g_tiltY.store(0.0f);
+}
+
+void UpdateTilt(POINT cursor) {
+    LARGE_INTEGER now = {}, freq = {};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    if (!g_lastCursorQpc || freq.QuadPart <= 0) {
+        ResetTilt(cursor);
+        return;
+    }
+    const float dt = static_cast<float>(now.QuadPart - g_lastCursorQpc) /
+                     static_cast<float>(freq.QuadPart);
+    if (dt < 0.0005f) return; // too soon for a meaningful velocity sample
+    g_tilt.Step(static_cast<float>(cursor.x - g_lastCursor.x),
+                static_cast<float>(cursor.y - g_lastCursor.y), dt);
+    g_lastCursor = cursor;
+    g_lastCursorQpc = now.QuadPart;
+    g_tiltX.store(g_tilt.angleX);
+    g_tiltY.store(g_tilt.angleY);
+}
+
+// Work areas (monitor minus taskbar) used to hide grid cells that do not fit.
+BOOL CALLBACK CollectWorkAreaProc(HMONITOR monitor, HDC, LPRECT, LPARAM param) {
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+        reinterpret_cast<std::vector<RECT>*>(param)->push_back(info.rcWork);
+    }
+    return TRUE;
+}
+
+// Whiteboard areas also account for auto-hide taskbars, whose space may not be
+// removed from MONITORINFO::rcWork while the taskbar is hidden.
+struct WhiteboardAreaData {
+    std::vector<RECT> taskbarRects;
+    std::vector<RECT> workAreas;
+};
+
+BOOL CALLBACK CollectTaskbarWindowProc(HWND window, LPARAM param) {
+    wchar_t className[64] = {};
+    if (!GetClassNameW(window, className, ARRAYSIZE(className))) return TRUE;
+    if (lstrcmpW(className, L"Shell_TrayWnd") != 0 &&
+        lstrcmpW(className, L"Shell_SecondaryTrayWnd") != 0) {
+        return TRUE;
+    }
+
+    RECT taskbarRect = {};
+    if (GetWindowRect(window, &taskbarRect)) {
+        reinterpret_cast<WhiteboardAreaData*>(param)->taskbarRects.push_back(taskbarRect);
+    }
+    return TRUE;
+}
+
+BOOL CALLBACK CollectWhiteboardWorkAreaProc(HMONITOR monitor, HDC, LPRECT,
+                                             LPARAM param) {
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+
+    auto* data = reinterpret_cast<WhiteboardAreaData*>(param);
+    RECT area = info.rcWork;
+    const UINT edges[] = {ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM};
+    for (UINT edge : edges) {
+        APPBARDATA appBarData = {};
+        appBarData.cbSize = sizeof(appBarData);
+        appBarData.uEdge = edge;
+        appBarData.rc = info.rcMonitor;
+        const HWND appBar = reinterpret_cast<HWND>(SHAppBarMessage(
+            ABM_GETAUTOHIDEBAREX, &appBarData));
+        RECT barRect = {};
+        if (!appBar || !GetWindowRect(appBar, &barRect)) continue;
+
+        switch (edge) {
+            case ABE_LEFT:
+                if (area.left <= info.rcMonitor.left) {
+                    area.left = std::min(area.right, info.rcMonitor.left +
+                        std::max<LONG>(1, barRect.right - barRect.left));
+                }
+                break;
+            case ABE_TOP:
+                if (area.top <= info.rcMonitor.top) {
+                    area.top = std::min(area.bottom, info.rcMonitor.top +
+                        std::max<LONG>(1, barRect.bottom - barRect.top));
+                }
+                break;
+            case ABE_RIGHT:
+                if (area.right >= info.rcMonitor.right) {
+                    area.right = std::max(area.left, info.rcMonitor.right -
+                        std::max<LONG>(1, barRect.right - barRect.left));
+                }
+                break;
+            case ABE_BOTTOM:
+                if (area.bottom >= info.rcMonitor.bottom) {
+                    area.bottom = std::max(area.top, info.rcMonitor.bottom -
+                        std::max<LONG>(1, barRect.bottom - barRect.top));
+                }
+                break;
+        }
+    }
+
+    // The shell taskbar can slide over the full work area when auto-hide is
+    // activated. Its window rectangle gives the edge and thickness even then.
+    for (const RECT& bar : data->taskbarRects) {
+        if (bar.right <= info.rcMonitor.left || bar.left >= info.rcMonitor.right ||
+            bar.bottom <= info.rcMonitor.top || bar.top >= info.rcMonitor.bottom) {
+            continue;
+        }
+        const LONG barWidth = bar.right - bar.left;
+        const LONG barHeight = bar.bottom - bar.top;
+        const bool horizontal = barWidth >= barHeight;
+        if (horizontal && barWidth >= (info.rcMonitor.right - info.rcMonitor.left) / 2) {
+            const LONG thickness = std::max<LONG>(1, barHeight);
+            if (bar.top <= info.rcMonitor.top + 2 && bar.bottom > info.rcMonitor.top) {
+                area.top = std::max(area.top,
+                    std::min(info.rcMonitor.bottom, info.rcMonitor.top + thickness));
+            } else if (bar.bottom >= info.rcMonitor.bottom - 2 &&
+                       bar.top < info.rcMonitor.bottom) {
+                area.bottom = std::min(area.bottom,
+                    std::max(info.rcMonitor.top, info.rcMonitor.bottom - thickness));
+            }
+        } else if (!horizontal && barHeight >= (info.rcMonitor.bottom - info.rcMonitor.top) / 2) {
+            const LONG thickness = std::max<LONG>(1, barWidth);
+            if (bar.left <= info.rcMonitor.left + 2 && bar.right > info.rcMonitor.left) {
+                area.left = std::max(area.left,
+                    std::min(info.rcMonitor.right, info.rcMonitor.left + thickness));
+            } else if (bar.right >= info.rcMonitor.right - 2 &&
+                       bar.left < info.rcMonitor.right) {
+                area.right = std::min(area.right,
+                    std::max(info.rcMonitor.left, info.rcMonitor.right - thickness));
+            }
+        }
+    }
+
+    if (area.right > area.left && area.bottom > area.top) {
+        data->workAreas.push_back(area);
+    }
+    return TRUE;
+}
+
+bool SameWorkAreas(const std::vector<RECT>& first, const std::vector<RECT>& second) {
+    if (first.size() != second.size()) return false;
+    for (size_t i = 0; i < first.size(); ++i) {
+        if (first[i].left != second[i].left || first[i].top != second[i].top ||
+            first[i].right != second[i].right || first[i].bottom != second[i].bottom) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True when an item whose icon centre is (x, y) fits inside one work area, i.e.
+// the same rule Explorer applies to icon placement. `extent` holds the item bounds
+// relative to the icon centre. A few pixels of slack absorb rounding. With no work
+// areas known, nothing is hidden.
+bool CellFitsWorkArea(const std::vector<RECT>& workAreas, float x, float y,
+                      const RECT& extent, float tolerance) {
+    if (workAreas.empty()) return true;
+    for (const RECT& area : workAreas) {
+        if (x + extent.left >= area.left - tolerance &&
+            x + extent.right <= area.right + tolerance &&
+            y + extent.top >= area.top - tolerance &&
+            y + extent.bottom <= area.bottom + tolerance) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CellPointLess(const POINT& first, const POINT& second) {
+    return first.y < second.y || (first.y == second.y && first.x < second.x);
+}
+
+bool ContainsCell(const std::vector<POINT>& sortedCells, int x, int y) {
+    const POINT cell = {x, y};
+    return std::binary_search(sortedCells.begin(), sortedCells.end(), cell,
+                              CellPointLess);
+}
+
+void RenderWhiteboard() {
+    if (!g_overlay || !IsWindow(g_overlay)) return;
+
+    POINT origin = {
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN)
+    };
+    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (width <= 0 || height <= 0) return;
+
+    const ULONGLONG areaCheckTick = GetTickCount64();
+    const bool sameCanvas = g_whiteboardDrawn.load() && IsWindowVisible(g_overlay) &&
+        g_whiteboardOrigin.x == origin.x && g_whiteboardOrigin.y == origin.y &&
+        g_whiteboardWidth == width && g_whiteboardHeight == height;
+    if (sameCanvas && areaCheckTick - g_whiteboardAreaCheckTick < 100) return;
+
+    WhiteboardAreaData areaData;
+    EnumWindows(CollectTaskbarWindowProc,
+                reinterpret_cast<LPARAM>(&areaData));
+    APPBARDATA taskbarData = {};
+    taskbarData.cbSize = sizeof(taskbarData);
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &taskbarData) &&
+        taskbarData.rc.right > taskbarData.rc.left &&
+        taskbarData.rc.bottom > taskbarData.rc.top) {
+        areaData.taskbarRects.push_back(taskbarData.rc);
+    }
+    EnumDisplayMonitors(nullptr, nullptr, CollectWhiteboardWorkAreaProc,
+                        reinterpret_cast<LPARAM>(&areaData));
+    std::vector<RECT>& workAreas = areaData.workAreas;
+    if (workAreas.empty()) {
+        workAreas.push_back({origin.x, origin.y, origin.x + width, origin.y + height});
+    }
+
+    if (sameCanvas && SameWorkAreas(g_whiteboardWorkAreas, workAreas)) {
+        g_whiteboardAreaCheckTick = areaCheckTick;
+        return;
+    }
+
+    if (!EnsureSurface(width, height) || !EnsureD2DResources()) return;
+    RECT surfaceRect = {0, 0, g_surfaceWidth, g_surfaceHeight};
+    if (FAILED(g_d2dDcTarget->BindDC(g_surface.dc, &surfaceRect))) return;
+
+    const float pitchX = static_cast<float>(std::max(16, g_pitchX));
+    const float pitchY = static_cast<float>(std::max(16, g_pitchY));
+    const float crossHalfSize = std::clamp(
+        std::min(pitchX, pitchY) * 0.055f, 3.0f, 5.0f);
+    const float edgeInset = 3.0f; // keep the 2 px stroke fully inside the work area
+
+    g_d2dTarget->BeginDraw();
+    g_d2dTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    for (const RECT& area : workAreas) {
+        const float left = static_cast<float>(area.left - origin.x) + edgeInset;
+        const float top = static_cast<float>(area.top - origin.y) + edgeInset;
+        const float right = static_cast<float>(area.right - origin.x) - edgeInset;
+        const float bottom = static_cast<float>(area.bottom - origin.y) - edgeInset;
+        const float innerWidth = right - left;
+        const float innerHeight = bottom - top;
+        if (innerWidth <= 0.0f || innerHeight <= 0.0f) continue;
+
+        const float minDimension = std::min(innerWidth, innerHeight);
+        const float cornerRadius = std::min(30.0f, minDimension * 0.035f);
+        const int columns = std::max(1, static_cast<int>(std::floor(innerWidth / pitchX)));
+        const int rows = std::max(1, static_cast<int>(std::floor(innerHeight / pitchY)));
+        const float spacingX = innerWidth / columns;
+        const float spacingY = innerHeight / rows;
+        const D2D1_ROUNDED_RECT board = {
+            D2D1::RectF(left, top, right, bottom), cornerRadius, cornerRadius
+        };
+
+        g_fillBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.025f));
+        g_borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.55f));
+        g_d2dTarget->FillRoundedRectangle(board, g_fillBrush);
+        g_d2dTarget->DrawRoundedRectangle(board, g_borderBrush, 2.0f);
+
+        g_borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.34f));
+        for (int row = 0; row < rows; ++row) {
+            const float y = top + (row + 0.5f) * spacingY;
+            for (int column = 0; column < columns; ++column) {
+                const float x = left + (column + 0.5f) * spacingX;
+                g_d2dTarget->DrawLine(
+                    D2D1::Point2F(x - crossHalfSize, y),
+                    D2D1::Point2F(x + crossHalfSize, y),
+                    g_borderBrush, 1.25f);
+                g_d2dTarget->DrawLine(
+                    D2D1::Point2F(x, y - crossHalfSize),
+                    D2D1::Point2F(x, y + crossHalfSize),
+                    g_borderBrush, 1.25f);
+            }
+        }
+    }
+
+    if (FAILED(g_d2dTarget->EndDraw())) {
+        g_whiteboardDrawn = false;
+        ReleaseD2DTarget();
+        return;
+    }
+
+    SIZE size = {width, height};
+    POINT source = {0, 0};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    if (UpdateLayeredWindow(g_overlay, nullptr, &origin, &size,
+            g_surface.dc, &source, 0, &blend, ULW_ALPHA)) {
+        SetWindowPos(g_overlay, HWND_TOPMOST, origin.x, origin.y,
+            width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        g_whiteboardOrigin = origin;
+        g_whiteboardWidth = width;
+        g_whiteboardHeight = height;
+        g_whiteboardWorkAreas = workAreas;
+        g_whiteboardAreaCheckTick = areaCheckTick;
+        g_whiteboardDrawn = true;
+    } else {
+        g_whiteboardDrawn = false;
+    }
+}
+
+void RenderGrid() {
+    if (!g_overlay || g_draggedIconOffsets.empty()) return;
+
+    const unsigned generation = g_dragGeneration.load();
+    if (generation != g_lastSceneGeneration) {
+        g_lastSceneGeneration = generation;
+        g_hasLastScene = false;
+        g_releaseOccupiedCells.clear();
+        g_releaseOccupiedItemCount = -1;
+        g_releaseOccupiedCacheTick = 0;
+        g_releaseOccupiedCacheValid = false;
+    }
+
+    if (g_alignToGridEnabled.load()) {
+        RenderWhiteboard();
+        return;
+    }
+
+    // After release the target cells stay where the icon was dropped.
+    const ULONGLONG releasedAt = g_releaseTick.load();
+    const ULONGLONG now = GetTickCount64();
+    POINT cursor = {};
+    if (releasedAt) {
+        cursor = g_releaseCursor;
+    } else {
+        GetCursorPos(&cursor);
+    }
+
+    UpdateTilt(cursor);
+
+    const POINT anchorCenter = {
+        cursor.x + g_iconOffset.x,
+        cursor.y + g_iconOffset.y
+    };
+
+    std::vector<POINT> iconCenters;
+    std::vector<POINT> targetCells;
+    iconCenters.reserve(g_draggedIconOffsets.size());
+    targetCells.reserve(g_draggedIconOffsets.size());
+
+    for (const POINT& offset : g_draggedIconOffsets) {
+        const POINT center = {
+            anchorCenter.x + offset.x,
+            anchorCenter.y + offset.y
+        };
+        iconCenters.push_back(center);
+        targetCells.push_back({0, 0});
+    }
+
+    std::vector<POINT> occupiedCells;
+    HWND listView = g_listView.load();
+    if (listView && IsWindow(listView)) {
+        const int itemCount = static_cast<int>(SendMessageW(
+            listView, LVM_GETITEMCOUNT, 0, 0));
+        const bool reuseReleasedCache = releasedAt && g_releaseOccupiedCacheValid &&
+            itemCount == g_releaseOccupiedItemCount &&
+            now - g_releaseOccupiedCacheTick < 100;
+        if (reuseReleasedCache) {
+            occupiedCells = g_releaseOccupiedCells;
+        } else {
+            occupiedCells.reserve(itemCount);
+            for (int index = 0; index < itemCount; ++index) {
+                const UINT state = static_cast<UINT>(SendMessageW(
+                    listView, LVM_GETITEMSTATE, index, LVIS_SELECTED));
+                if (state & LVIS_SELECTED) continue;
+
+                RECT itemRect = {};
+                itemRect.left = LVIR_ICON;
+                if (!SendMessageW(listView, LVM_GETITEMRECT, index,
+                                  reinterpret_cast<LPARAM>(&itemRect))) continue;
+
+                POINT center = {
+                    (itemRect.left + itemRect.right) / 2,
+                    (itemRect.top + itemRect.bottom) / 2
+                };
+                if (!ClientToScreen(listView, &center)) continue;
+
+                const int cellX = static_cast<int>(std::lround(
+                    static_cast<float>(center.x - g_baseCenter.x) / g_pitchX));
+                const int cellY = static_cast<int>(std::lround(
+                    static_cast<float>(center.y - g_baseCenter.y) / g_pitchY));
+                occupiedCells.push_back({cellX, cellY});
+            }
+            std::sort(occupiedCells.begin(), occupiedCells.end(), CellPointLess);
+            if (releasedAt) {
+                g_releaseOccupiedCells = occupiedCells;
+                g_releaseOccupiedItemCount = itemCount;
+                g_releaseOccupiedCacheTick = now;
+                g_releaseOccupiedCacheValid = true;
+            }
+        }
+    }
+
+    if (g_targetAnimations.size() != targetCells.size()) {
+        g_targetAnimations.resize(targetCells.size());
+    }
+
+    for (size_t i = 0; i < targetCells.size(); ++i) {
+        const POINT& center = iconCenters[i];
+        const float gridX = static_cast<float>(center.x - g_baseCenter.x) / g_pitchX;
+        const float gridY = static_cast<float>(center.y - g_baseCenter.y) / g_pitchY;
+        int targetX = static_cast<int>(std::lround(gridX));
+        int targetY = static_cast<int>(std::lround(gridY));
+        const TargetAnimation& previous = g_targetAnimations[i];
+
+        if (previous.cellX != INT_MIN && targetX != previous.cellX) {
+            const float boundary = previous.cellX +
+                (targetX > previous.cellX ? 0.5f : -0.5f) +
+                (targetX > previous.cellX ? 1.0f : -1.0f) *
+                    (kTargetHysteresisPixels / g_pitchX);
+            if ((targetX > previous.cellX && gridX < boundary) ||
+                (targetX < previous.cellX && gridX > boundary)) {
+                targetX = previous.cellX;
+            }
+        }
+
+        if (previous.cellY != INT_MIN && targetY != previous.cellY) {
+            const float boundary = previous.cellY +
+                (targetY > previous.cellY ? 0.5f : -0.5f) +
+                (targetY > previous.cellY ? 1.0f : -1.0f) *
+                    (kTargetHysteresisPixels / g_pitchY);
+            if ((targetY > previous.cellY && gridY < boundary) ||
+                (targetY < previous.cellY && gridY > boundary)) {
+                targetY = previous.cellY;
+            }
+        }
+
+        targetCells[i] = {targetX, targetY};
+        TargetAnimation& animation = g_targetAnimations[i];
+        if (animation.cellX != targetX || animation.cellY != targetY) {
+            animation.cellX = targetX;
+            animation.cellY = targetY;
+            animation.started = now;
+        }
+    }
+
+    // Publish what is highlighted so the drop can land on exactly this cell. After
+    // release the last published cells are kept (and drawn), so a cursor that drifts
+    // across a cell boundary a frame later cannot change the answer.
+    {
+        AcquireSRWLockExclusive(&g_dropTargetLock);
+        if (!g_releaseTick.load() && !g_dropFinished.load()) {
+            g_dropTargets.assign(targetCells.size(), DropTarget());
+            for (size_t i = 0; i < targetCells.size(); ++i) {
+                const POINT cell = targetCells[i];
+                const auto sameCell = [&cell](const POINT& other) {
+                    return other.x == cell.x && other.y == cell.y;
+                };
+                g_dropTargets[i].cell = cell;
+                g_dropTargets[i].free =
+                    std::none_of(occupiedCells.begin(), occupiedCells.end(), sameCell) &&
+                    std::none_of(g_folderCells.begin(), g_folderCells.end(), sameCell);
+            }
+        } else if (g_dropTargets.size() == targetCells.size()) {
+            for (size_t i = 0; i < targetCells.size(); ++i) {
+                targetCells[i] = g_dropTargets[i].cell;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_dropTargetLock);
+    }
+
+    int minCellX = INT_MAX, minCellY = INT_MAX;
+    int maxCellX = INT_MIN, maxCellY = INT_MIN;
+    for (const POINT& cell : targetCells) {
+        minCellX = std::min(minCellX, static_cast<int>(cell.x) - kVisibleRadiusBounds);
+        minCellY = std::min(minCellY, static_cast<int>(cell.y) - kVisibleRadiusBounds);
+        maxCellX = std::max(maxCellX, static_cast<int>(cell.x) + kVisibleRadiusBounds);
+        maxCellY = std::max(maxCellY, static_cast<int>(cell.y) + kVisibleRadiusBounds);
+    }
+
+    POINT surfaceOrigin = {
+        g_baseCenter.x + minCellX * g_pitchX - g_pitchX / 2,
+        g_baseCenter.y + minCellY * g_pitchY - g_pitchY / 2
+    };
+
+    const int columns = maxCellX - minCellX + 1;
+    const int rows = maxCellY - minCellY + 1;
+    const int surfaceWidth = columns * g_pitchX;
+    const int surfaceHeight = rows * g_pitchY;
+    if (!g_overlay || !IsWindow(g_overlay)) return;
+
+    if (g_gpuRenderer) {
+        if (static_cast<UINT>(surfaceWidth) > g_gpuMaxSurfaceDimension ||
+            static_cast<UINT>(surfaceHeight) > g_gpuMaxSurfaceDimension) {
+            InitializeFallbackRenderer();
+            return;
+        }
+        if (!EnsureGpuSurface(surfaceWidth, surfaceHeight) ||
+            !PositionGpuOverlay(surfaceOrigin, surfaceWidth, surfaceHeight)) {
+            RecoverRenderer();
+            return;
+        }
+    } else {
+        if (!EnsureSurface(surfaceWidth, surfaceHeight) || !EnsureD2DResources()) return;
+        RECT surfaceRect = {0, 0, g_surfaceWidth, g_surfaceHeight};
+        if (FAILED(g_d2dDcTarget->BindDC(g_surface.dc, &surfaceRect))) return;
+    }
+
+    const float cellSize = static_cast<float>(std::min(g_pitchX, g_pitchY));
+    const float normalSize = cellSize * 0.68f;
+    const float nearbyMaxSize = cellSize * 0.93f;
+    const float targetStartSize = cellSize * 0.68f;
+    const float targetEndSize = cellSize * 0.99f;
+    const float corner = cellSize * kCornerScale;
+    const float border = std::max(1.2f, cellSize / 90.0f * kBorderScale);
+    const float radiusX = g_pitchX * kVisibleRadiusCells;
+    const float radiusY = g_pitchY * kVisibleRadiusCells;
+
+    const float sinceGrab = static_cast<float>(now - g_dragStartTick);
+    const float settle = releasedAt
+        ? std::clamp(static_cast<float>(now - releasedAt) / kSettleMs, 0.0f, 1.0f)
+        : 0.0f;
+
+    // A cell is shown only if an icon placed there would fit the work area.
+    // Independent of the animated square size, so visibility never flickers.
+    const float fitTolerance = 4.0f;
+    const float gridShiftY = static_cast<float>(
+        std::lround(g_pitchY * kGridVerticalOffsetCells));
+    std::vector<RECT> workAreas;
+    EnumDisplayMonitors(nullptr, nullptr, CollectWorkAreaProc,
+                        reinterpret_cast<LPARAM>(&workAreas));
+
+    uint64_t sceneHash = 1469598103934665603ull;
+    sceneHash = MixSceneHash(sceneHash, g_baseCenter.x);
+    sceneHash = MixSceneHash(sceneHash, g_baseCenter.y);
+    sceneHash = MixSceneHash(sceneHash, g_pitchX);
+    sceneHash = MixSceneHash(sceneHash, g_pitchY);
+    sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.left);
+    sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.top);
+    sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.right);
+    sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.bottom);
+    for (const POINT& center : iconCenters) {
+        sceneHash = MixSceneHash(sceneHash, center.x);
+        sceneHash = MixSceneHash(sceneHash, center.y);
+    }
+    for (const POINT& cell : targetCells) {
+        sceneHash = MixSceneHash(sceneHash, cell.x);
+        sceneHash = MixSceneHash(sceneHash, cell.y);
+    }
+    for (const POINT& cell : occupiedCells) {
+        sceneHash = MixSceneHash(sceneHash, cell.x);
+        sceneHash = MixSceneHash(sceneHash, cell.y);
+    }
+    for (const POINT& cell : g_folderCells) {
+        sceneHash = MixSceneHash(sceneHash, cell.x);
+        sceneHash = MixSceneHash(sceneHash, cell.y);
+    }
+    for (const RECT& area : workAreas) {
+        sceneHash = MixSceneHash(sceneHash, area.left);
+        sceneHash = MixSceneHash(sceneHash, area.top);
+        sceneHash = MixSceneHash(sceneHash, area.right);
+        sceneHash = MixSceneHash(sceneHash, area.bottom);
+    }
+
+    bool timedAnimationActive = sinceGrab <
+        kAppearMs + kAppearStaggerMs * (kVisibleRadiusCells + 0.5f);
+    if (releasedAt && now - releasedAt < static_cast<ULONGLONG>(kSettleMs)) {
+        timedAnimationActive = true;
+    }
+    for (const TargetAnimation& animation : g_targetAnimations) {
+        if (animation.started && now - animation.started < 180) {
+            timedAnimationActive = true;
+            break;
+        }
+    }
+    if (g_hasLastScene && !timedAnimationActive && !g_lastFrameWasAnimated &&
+        sceneHash == g_lastSceneHash) {
+        return;
+    }
+
+    g_d2dTarget->BeginDraw();
+    g_d2dTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+    for (int row = 0; row < rows; ++row) {
+        for (int column = 0; column < columns; ++column) {
+            const int cellX = minCellX + column;
+            const int cellY = minCellY + row;
+            const float screenX = static_cast<float>(g_baseCenter.x + cellX * g_pitchX);
+            const float screenY = static_cast<float>(g_baseCenter.y + cellY * g_pitchY);
+
+            // Never draw cells that fall under the taskbar or past a screen edge.
+            // (the grid is drawn gridShiftY below the icon-centre lattice)
+            if (!CellFitsWorkArea(workAreas, screenX, screenY - gridShiftY,
+                                  g_itemBoundsOffset, fitTolerance)) continue;
+
+            float proximity = 0.0f;
+            float nearestCells = 1000.0f; // distance to the closest dragged icon, in cells
+            int targetIndex = -1;
+
+            for (size_t i = 0; i < targetCells.size(); ++i) {
+                const float dx = (screenX - iconCenters[i].x) / radiusX;
+                const float dy = (screenY - iconCenters[i].y) / radiusY;
+                const float distance = std::sqrt(dx * dx + dy * dy);
+                nearestCells = std::min(nearestCells, distance * kVisibleRadiusCells);
+                if (distance <= 1.0f) {
+                    proximity = std::max(proximity, 1.0f - SmoothStep(distance));
+                }
+
+                if (targetCells[i].x == cellX && targetCells[i].y == cellY) {
+                    targetIndex = static_cast<int>(i);
+                }
+            }
+
+            const bool isDropCell = targetIndex >= 0;
+            const bool isOccupied = ContainsCell(occupiedCells, cellX, cellY);
+            const bool isFolder = ContainsCell(g_folderCells, cellX, cellY);
+            if (isDropCell) proximity = std::max(proximity, 0.96f);
+            if (proximity <= 0.015f) continue;
+
+            float squareSize = normalSize +
+                (nearbyMaxSize - normalSize) * proximity;
+            float fillAlpha = 2.0f + 14.0f * proximity;
+            float borderAlpha = 6.0f + 104.0f * proximity;
+            float cellBorder = border;
+
+            if (isDropCell) {
+                const ULONGLONG elapsed = now - g_targetAnimations[targetIndex].started;
+                const float progress = SmoothStep(
+                    static_cast<float>(std::min<ULONGLONG>(elapsed, 180)) / 180.0f);
+                squareSize = targetStartSize +
+                    (targetEndSize - targetStartSize) * progress;
+                fillAlpha = 30.0f + 20.0f * progress;
+                borderAlpha = 205.0f;
+                cellBorder = border * 1.35f;
+            }
+
+            // Special cells keep their full strength only when the icon is close
+            // (or they are the drop target); farther away they fade with proximity
+            // like the normal cells instead of popping in at maximum opacity.
+            if (isFolder) {
+                fillAlpha = isDropCell ? 50.0f : 4.0f + 46.0f * proximity;
+                borderAlpha = isDropCell ? 200.0f : 6.0f + 194.0f * proximity;
+                cellBorder = std::max(cellBorder, border * 1.45f);
+            } else if (isOccupied) {
+                fillAlpha = isDropCell ? 50.0f : 3.0f + 37.0f * proximity;
+                borderAlpha = isDropCell ? 200.0f : 6.0f + 194.0f * proximity;
+                cellBorder = std::max(cellBorder, border * 1.75f);
+            }
+
+            // Pick-up: cells fade/scale in as a ripple spreading from the icon.
+            float presence = SmoothStep(
+                (sinceGrab - kAppearStaggerMs * nearestCells) / kAppearMs);
+            if (settle > 0.0f) {
+                if (isDropCell) {
+                    // Drop: the target cell presses down onto the icon, flashes, then fades.
+                    const float press = SmoothStep(std::min(1.0f, settle / 0.5f));
+                    squareSize += (cellSize * 0.86f - squareSize) * press;
+                    fillAlpha += 35.0f * std::sin(3.14159265f * std::min(1.0f, settle / 0.5f));
+                    presence *= 1.0f - SmoothStep((settle - 0.45f) / 0.55f);
+                } else {
+                    presence *= 1.0f - SmoothStep(settle);
+                }
+            }
+            if (presence <= 0.01f) continue;
+            squareSize *= 0.88f + 0.12f * presence;
+            fillAlpha *= presence;
+            borderAlpha *= presence;
+
+            const float halfSize = squareSize * 0.5f;
+            const float centerX = (column + 0.5f) * g_pitchX;
+            const float centerY = (row + 0.5f) * g_pitchY;
+
+            const float radius = std::min(corner, squareSize * 0.25f);
+            const D2D1_ROUNDED_RECT roundedRect = {
+                D2D1::RectF(
+                    centerX - halfSize,
+                    centerY - halfSize,
+                    centerX + halfSize,
+                    centerY + halfSize),
+                radius,
+                radius
+            };
+
+            const float red = 1.0f;
+            const float green = isFolder ? 0.58f : (isOccupied ? 0.025f : 1.0f);
+            const float blue = isFolder ? 0.0f : (isOccupied ? 0.025f : 1.0f);
+            g_fillBrush->SetColor(D2D1::ColorF(
+                red, green, blue,
+                std::clamp(fillAlpha / 255.0f, 0.0f, 1.0f)));
+            g_borderBrush->SetColor(D2D1::ColorF(
+                red, green, blue,
+                std::clamp(borderAlpha / 255.0f, 0.0f, 1.0f)));
+
+            g_d2dTarget->FillRoundedRectangle(roundedRect, g_fillBrush);
+            g_d2dTarget->DrawRoundedRectangle(
+                roundedRect, g_borderBrush, cellBorder);
+        }
+    }
+
+    const HRESULT drawResult = g_d2dTarget->EndDraw();
+    if (FAILED(drawResult)) {
+        g_hasLastScene = false;
+        g_lastFrameWasAnimated = false;
+        if (g_gpuRenderer) RecoverRenderer();
+        else ReleaseD2DTarget();
+        return;
+    }
+
+    if (g_gpuRenderer) {
+        HRESULT hr = g_swapChain->Present(1, 0);
+        if (SUCCEEDED(hr)) hr = g_compositionDevice->Commit();
+        if (SUCCEEDED(hr) && !ShowGpuOverlay()) hr = E_FAIL;
+        if (FAILED(hr)) {
+            RecoverRenderer();
+        } else {
+            g_lastSceneHash = sceneHash;
+            g_hasLastScene = true;
+            g_lastFrameWasAnimated = timedAnimationActive;
+            g_gpuRecoveryAttempted = false;
+        }
+        return;
+    }
+
+    SIZE size = {g_surfaceWidth, g_surfaceHeight};
+    POINT source = {0, 0};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    if (UpdateLayeredWindow(g_overlay, nullptr, &surfaceOrigin, &size,
+            g_surface.dc, &source, 0, &blend, ULW_ALPHA)) {
+        g_lastSceneHash = sceneHash;
+        g_hasLastScene = true;
+        g_lastFrameWasAnimated = timedAnimationActive;
+        SetWindowPos(g_overlay, HWND_TOPMOST, surfaceOrigin.x, surfaceOrigin.y,
+            size.cx, size.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        g_hasLastScene = false;
+        g_lastFrameWasAnimated = false;
+    }
+}
+
+void StopDrag() {
+    g_dragActive = false;
+    g_alignToGridEnabled = false;
+    g_whiteboardDrawn = false;
+    g_draggedIconOffsets.clear();
+    g_folderCells.clear();
+    g_targetAnimations.clear();
+    g_lastCursorQpc = 0;
+    g_tiltX.store(0.0f);
+    g_tiltY.store(0.0f);
+    g_dropFinished = false;
+    g_releaseTick = 0;
+    g_draggedItemIndices.clear();
+}
+
+int PositiveModulo(int value, int divisor) {
+    const int remainder = value % divisor;
+    return remainder < 0 ? remainder + divisor : remainder;
+}
+
+int Median(std::vector<int>& values) {
+    if (values.empty()) return 0;
+    const size_t middle = values.size() / 2;
+    std::nth_element(values.begin(), values.begin() + middle, values.end());
+    return values[middle];
+}
+
+POINT GetDesktopGridOrigin(HWND listView, POINT referenceCenter) {
+    std::vector<int> phasesX;
+    std::vector<int> phasesY;
+    const int itemCount = static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0));
+
+    phasesX.reserve(itemCount);
+    phasesY.reserve(itemCount);
+
+    for (int index = 0; index < itemCount; ++index) {
+        RECT rect = {};
+        rect.left = LVIR_ICON;
+        if (!SendMessageW(listView, LVM_GETITEMRECT, index,
+                          reinterpret_cast<LPARAM>(&rect))) continue;
+
+        POINT center = {
+            (rect.left + rect.right) / 2,
+            (rect.top + rect.bottom) / 2
+        };
+        if (!ClientToScreen(listView, &center)) continue;
+
+        phasesX.push_back(PositiveModulo(center.x, g_pitchX));
+        phasesY.push_back(PositiveModulo(center.y, g_pitchY));
+    }
+
+    if (phasesX.empty() || phasesY.empty()) return referenceCenter;
+
+    const int phaseX = Median(phasesX);
+    const int phaseY = Median(phasesY);
+    return {
+        phaseX + static_cast<int>(std::lround(
+            static_cast<double>(referenceCenter.x - phaseX) / g_pitchX)) * g_pitchX,
+        phaseY + static_cast<int>(std::lround(
+            static_cast<double>(referenceCenter.y - phaseY) / g_pitchY)) * g_pitchY
+    };
+}
+
+bool IsDesktopFolderItem(HWND listView, int index, IShellFolder* desktopFolder) {
+    if (!desktopFolder) return false;
+
+    wchar_t itemName[MAX_PATH] = {};
+    LVITEMW item = {};
+    item.iSubItem = 0;
+    item.pszText = itemName;
+    item.cchTextMax = MAX_PATH;
+    if (!SendMessageW(listView, LVM_GETITEMTEXTW, index,
+                      reinterpret_cast<LPARAM>(&item))) return false;
+
+    ULONG eaten = 0;
+    PIDLIST_RELATIVE childPidl = nullptr;
+    SFGAOF attributes = SFGAO_FOLDER | SFGAO_DROPTARGET;
+    const HRESULT parsed = desktopFolder->ParseDisplayName(
+        listView, nullptr, itemName, &eaten, &childPidl, &attributes);
+    if (FAILED(parsed) || !childPidl) return false;
+
+    const bool isFolder = (attributes & SFGAO_FOLDER) != 0;
+    CoTaskMemFree(childPidl);
+    return isFolder;
+}
+
+void CacheFolderCells(HWND listView, int draggedIndex) {
+    g_folderCells.clear();
+    if (!listView || !IsWindow(listView)) return;
+
+    IShellFolder* desktopFolder = nullptr;
+    if (FAILED(SHGetDesktopFolder(&desktopFolder)) || !desktopFolder) return;
+
+    const int itemCount = static_cast<int>(SendMessageW(
+        listView, LVM_GETITEMCOUNT, 0, 0));
+    for (int index = 0; index < itemCount; ++index) {
+        const UINT state = static_cast<UINT>(SendMessageW(
+            listView, LVM_GETITEMSTATE, index, LVIS_SELECTED));
+        if ((state & LVIS_SELECTED) || index == draggedIndex) continue;
+        if (!IsDesktopFolderItem(listView, index, desktopFolder)) continue;
+
+        RECT itemRect = {};
+        itemRect.left = LVIR_ICON;
+        if (!SendMessageW(listView, LVM_GETITEMRECT, index,
+                          reinterpret_cast<LPARAM>(&itemRect))) continue;
+
+        POINT center = {
+            (itemRect.left + itemRect.right) / 2,
+            (itemRect.top + itemRect.bottom) / 2
+        };
+        if (!ClientToScreen(listView, &center)) continue;
+
+        const int cellX = static_cast<int>(std::lround(
+            static_cast<float>(center.x - g_baseCenter.x) / g_pitchX));
+        const int cellY = static_cast<int>(std::lround(
+            static_cast<float>(center.y - g_baseCenter.y) / g_pitchY));
+        g_folderCells.push_back({cellX, cellY});
+    }
+
+    desktopFolder->Release();
+    std::sort(g_folderCells.begin(), g_folderCells.end(), CellPointLess);
+}
+
+// ---- Drop animation of the real desktop icons ---------------------------------
+// Explorer puts a dropped icon at its final spot instantly. Right after the drop we
+// move each icon back to where the drag image was released and then slide it to its
+// real position with LVM_SETITEMPOSITION, so the native icon (label, selection and
+// all) glides into place. No ghost icon, nothing is drawn by us.
+struct IconSettle {
+    int index = 0;
+    POINT start = {};
+    POINT finalPos = {};
+};
+
+SRWLOCK g_iconSettleLock = SRWLOCK_INIT;
+std::vector<IconSettle> g_iconSettles;
+std::atomic<bool> g_iconSettleActive{false};
+ULONGLONG g_iconSettleStart = 0;
+bool g_iconSettleRestoreSnap = false;
+
+// Snaps every animated icon to its final position and restores the grid-snap style.
+void FinishIconSettle() {
+    if (!g_iconSettleActive.load()) return;
+    std::vector<IconSettle> settles;
+    bool restoreSnap = false;
+    AcquireSRWLockExclusive(&g_iconSettleLock);
+    settles.swap(g_iconSettles);
+    restoreSnap = g_iconSettleRestoreSnap;
+    g_iconSettleRestoreSnap = false;
+    g_iconSettleActive = false;
+    ReleaseSRWLockExclusive(&g_iconSettleLock);
+
+    HWND listView = g_listView.load();
+    if (!listView || !IsWindow(listView)) return;
+    for (const IconSettle& item : settles) {
+        SendMessageW(listView, LVM_SETITEMPOSITION, item.index,
+                     MAKELPARAM(item.finalPos.x, item.finalPos.y));
+    }
+    if (restoreSnap) {
+        SendMessageW(listView, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                     LVS_EX_SNAPTOGRID, LVS_EX_SNAPTOGRID);
+    }
+}
+
+// Called on the shell thread right after the drop returned, before anything repaints.
+void BeginIconSettle() {
+    HWND listView = g_listView.load();
+    if (!listView || !IsWindow(listView)) return;
+    FinishIconSettle();
+    if (GetWindowLongPtrW(listView, GWL_STYLE) & LVS_AUTOARRANGE) return; // layout is not ours
+    if (g_draggedItemIndices.size() != g_draggedIconOffsets.size()) return;
+    // Dropped into a folder / the recycle bin / an app: icons left the desktop and the
+    // indices no longer mean what they did, so leave everything to Explorer.
+    if (static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0)) != g_dragItemCount) return;
+
+    std::vector<DropTarget> targets;
+    AcquireSRWLockExclusive(&g_dropTargetLock);
+    targets = g_dropTargets;
+    ReleaseSRWLockExclusive(&g_dropTargetLock);
+    const bool haveTargets = targets.size() == g_draggedItemIndices.size();
+    const int gridShiftY = static_cast<int>(std::lround(g_pitchY * kGridVerticalOffsetCells));
+    std::vector<RECT> workAreas;
+    EnumDisplayMonitors(nullptr, nullptr, CollectWorkAreaProc,
+                        reinterpret_cast<LPARAM>(&workAreas));
+
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    const POINT anchor = {cursor.x + g_iconOffset.x, cursor.y + g_iconOffset.y};
+
+    std::vector<IconSettle> settles;
+    for (size_t i = 0; i < g_draggedItemIndices.size(); ++i) {
+        const int index = g_draggedItemIndices[i];
+        POINT finalPos = {};
+        if (!SendMessageW(listView, LVM_GETITEMPOSITION, index,
+                          reinterpret_cast<LPARAM>(&finalPos))) continue;
+        RECT iconRect = {};
+        iconRect.left = LVIR_ICON;
+        if (!SendMessageW(listView, LVM_GETITEMRECT, index,
+                          reinterpret_cast<LPARAM>(&iconRect))) continue;
+        POINT finalCenter = {(iconRect.left + iconRect.right) / 2,
+                             (iconRect.top + iconRect.bottom) / 2};
+        ClientToScreen(listView, &finalCenter);
+
+        // Where this icon was on screen (under the drag image) at the moment of release.
+        const POINT startCenter = {anchor.x + g_draggedIconOffsets[i].x,
+                                   anchor.y + g_draggedIconOffsets[i].y};
+        // In whiteboard mode, keep Explorer's exact drop position. In grid mode, use
+        // the highlighted cell when it is free and fits the screen.
+        POINT destination = finalPos;
+        if (!g_alignToGridEnabled.load() && haveTargets && targets[i].free) {
+            const POINT desired = {
+                g_baseCenter.x + targets[i].cell.x * g_pitchX,
+                g_baseCenter.y - gridShiftY + targets[i].cell.y * g_pitchY};
+            if (CellFitsWorkArea(workAreas, static_cast<float>(desired.x),
+                                 static_cast<float>(desired.y), g_itemBoundsOffset, 4.0f)) {
+                destination = {finalPos.x + (desired.x - finalCenter.x),
+                               finalPos.y + (desired.y - finalCenter.y)};
+            }
+        }
+
+        IconSettle item;
+        item.index = index;
+        item.finalPos = destination;
+        item.start = {finalPos.x + (startCenter.x - finalCenter.x),
+                      finalPos.y + (startCenter.y - finalCenter.y)};
+        const bool alreadyThere = std::abs(item.start.x - destination.x) < 2 &&
+                                  std::abs(item.start.y - destination.y) < 2 &&
+                                  destination.x == finalPos.x && destination.y == finalPos.y;
+        if (alreadyThere) continue;
+        settles.push_back(item);
+    }
+    if (settles.empty()) return;
+
+    // Grid snapping would round every intermediate position; suspend it meanwhile.
+    const LRESULT exStyle = SendMessageW(listView, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0);
+    const bool hadSnap = (exStyle & LVS_EX_SNAPTOGRID) != 0;
+    if (hadSnap) {
+        SendMessageW(listView, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_SNAPTOGRID, 0);
+    }
+    for (const IconSettle& item : settles) {
+        SendMessageW(listView, LVM_SETITEMPOSITION, item.index,
+                     MAKELPARAM(item.start.x, item.start.y));
+    }
+
+    AcquireSRWLockExclusive(&g_iconSettleLock);
+    g_iconSettles = std::move(settles);
+    g_iconSettleRestoreSnap = hadSnap;
+    g_iconSettleStart = GetTickCount64();
+    g_iconSettleActive = true;
+    ReleaseSRWLockExclusive(&g_iconSettleLock);
+}
+
+// Render thread, every frame. Uses PostMessage so it can never deadlock against the
+// shell thread; posted messages keep their order, so the final position always lands
+// before the snap style is restored.
+void UpdateIconSettle(ULONGLONG now) {
+    if (!g_iconSettleActive.load()) return;
+
+    struct Frame { int index; POINT pos; };
+    std::vector<Frame> frame;
+    bool done = false;
+    bool restoreSnap = false;
+
+    AcquireSRWLockExclusive(&g_iconSettleLock);
+    const float t = std::clamp(
+        static_cast<float>(now - g_iconSettleStart) / kIconSettleMs, 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    const float eased = 1.0f - inv * inv * inv; // ease-out cubic: fast start, soft landing
+    done = t >= 1.0f;
+    frame.reserve(g_iconSettles.size());
+    for (const IconSettle& item : g_iconSettles) {
+        POINT pos = item.finalPos;
+        if (!done) {
+            pos.x = item.start.x + static_cast<LONG>(
+                std::lround((item.finalPos.x - item.start.x) * eased));
+            pos.y = item.start.y + static_cast<LONG>(
+                std::lround((item.finalPos.y - item.start.y) * eased));
+        }
+        frame.push_back({item.index, pos});
+    }
+    if (done) {
+        restoreSnap = g_iconSettleRestoreSnap;
+        g_iconSettleRestoreSnap = false;
+        g_iconSettles.clear();
+        g_iconSettleActive = false;
+    }
+    ReleaseSRWLockExclusive(&g_iconSettleLock);
+
+    HWND listView = g_listView.load();
+    if (!listView || !IsWindow(listView)) return;
+    for (const Frame& item : frame) {
+        PostMessageW(listView, LVM_SETITEMPOSITION, item.index,
+                     MAKELPARAM(item.pos.x, item.pos.y));
+    }
+    if (done && restoreSnap) {
+        PostMessageW(listView, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                     LVS_EX_SNAPTOGRID, LVS_EX_SNAPTOGRID);
+    }
+}
+
+void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
+    if (!listView || !notification || notification->iItem < 0) return;
+    FinishIconSettle(); // never start a drag with icons still mid-animation
+    const DWORD extendedStyle = static_cast<DWORD>(SendMessageW(
+        listView, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0));
+    g_alignToGridEnabled = (extendedStyle & LVS_EX_SNAPTOGRID) == 0;
+    g_whiteboardDrawn = false;
+    RECT iconRect = {};
+    iconRect.left = LVIR_ICON;
+    if (!SendMessageW(listView, LVM_GETITEMRECT, notification->iItem, reinterpret_cast<LPARAM>(&iconRect))) return;
+    RECT boundsRect = {};
+    boundsRect.left = LVIR_BOUNDS;
+    if (!SendMessageW(listView, LVM_GETITEMRECT, notification->iItem, reinterpret_cast<LPARAM>(&boundsRect))) return;
+
+    {
+        const LONG iconCenterX = (iconRect.left + iconRect.right) / 2;
+        const LONG iconCenterY = (iconRect.top + iconRect.bottom) / 2;
+        g_itemBoundsOffset = {boundsRect.left - iconCenterX, boundsRect.top - iconCenterY,
+                              boundsRect.right - iconCenterX, boundsRect.bottom - iconCenterY};
+    }
+    g_iconWidth = static_cast<int>(std::max<LONG>(1, boundsRect.right - boundsRect.left));
+    g_iconHeight = static_cast<int>(std::max<LONG>(1, boundsRect.bottom - boundsRect.top));
+    POINT anchorCenter = {(iconRect.left + iconRect.right) / 2, (iconRect.top + iconRect.bottom) / 2};
+    ClientToScreen(listView, &anchorCenter);
+
+    const DWORD spacing = static_cast<DWORD>(SendMessageW(listView, LVM_GETITEMSPACING, FALSE, 0));
+    const int spacingX = LOWORD(spacing), spacingY = HIWORD(spacing);
+    if (spacingX > 16) g_pitchX = spacingX;
+    if (spacingY > 16) g_pitchY = spacingY;
+
+    POINT cursor = {};
+    GetCursorPos(&cursor);
+    g_iconOffset = {anchorCenter.x - cursor.x, anchorCenter.y - cursor.y};
+    g_draggedIconOffsets.clear();
+    g_draggedItemIndices.clear();
+    AcquireSRWLockExclusive(&g_dropTargetLock);
+    g_dropTargets.clear();
+    ReleaseSRWLockExclusive(&g_dropTargetLock);
+    const int itemCount = static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0));
+    g_dragItemCount = itemCount;
+    bool anchorIncluded = false;
+
+    for (int index = 0; index < itemCount; ++index) {
+        const UINT state = static_cast<UINT>(SendMessageW(listView, LVM_GETITEMSTATE, index, LVIS_SELECTED));
+        if (!(state & LVIS_SELECTED) && index != notification->iItem) continue;
+        RECT itemIconRect = {};
+        itemIconRect.left = LVIR_ICON;
+        if (!SendMessageW(listView, LVM_GETITEMRECT, index, reinterpret_cast<LPARAM>(&itemIconRect))) continue;
+        POINT center = {
+            (itemIconRect.left + itemIconRect.right) / 2,
+            (itemIconRect.top + itemIconRect.bottom) / 2
+        };
+        ClientToScreen(listView, &center);
+        g_draggedIconOffsets.push_back({center.x - anchorCenter.x, center.y - anchorCenter.y});
+        g_draggedItemIndices.push_back(index);
+        if (index == notification->iItem) anchorIncluded = true;
+    }
+    if (!anchorIncluded) {
+        g_draggedIconOffsets.push_back({0, 0});
+        g_draggedItemIndices.push_back(notification->iItem);
+    }
+    if (g_draggedIconOffsets.empty()) {
+        g_draggedIconOffsets.push_back({0, 0});
+        g_draggedItemIndices.push_back(notification->iItem);
+    }
+
+    ResetTilt(cursor);
+    g_dragGeneration.fetch_add(1);
+
+    g_baseCenter = GetDesktopGridOrigin(listView, anchorCenter);
+    g_baseCenter.y += static_cast<LONG>(std::lround(g_pitchY * kGridVerticalOffsetCells));
+    CacheFolderCells(listView, notification->iItem);
+    g_dragButton = notification->hdr.code == LVN_BEGINRDRAG ? VK_RBUTTON : VK_LBUTTON;
+    g_releaseTick = 0;
+    g_dropFinished = false;
+    g_dragStartTick = GetTickCount64();
+    g_dragActive = true;
+}
+
+LRESULT CALLBACK DefViewSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
+                                     LPARAM lParam, DWORD_PTR refData) {
+    if (message == WM_NOTIFY) {
+        const NMHDR* header = reinterpret_cast<const NMHDR*>(lParam);
+        HWND listView = g_listView.load();
+        if (header && listView && header->hwndFrom == listView &&
+            (header->code == LVN_BEGINDRAG || header->code == LVN_BEGINRDRAG)) {
+            BeginDrag(listView, reinterpret_cast<const NMLISTVIEW*>(lParam));
+        }
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+inline uint32_t SampleBilinear(const uint32_t* pixels, int width, int height,
+                              float sx, float sy) {
+    // (sx, sy) are in pixel-edge coordinates; pixel i is centred at i + 0.5.
+    const float fx = sx - 0.5f, fy = sy - 0.5f;
+    const float flx = std::floor(fx), fly = std::floor(fy);
+    const int x0 = static_cast<int>(flx), y0 = static_cast<int>(fly);
+    if (x0 < -1 || y0 < -1 || x0 >= width || y0 >= height) return 0u;
+
+    const uint32_t wx = static_cast<uint32_t>((fx - flx) * 256.0f);
+    const uint32_t wy = static_cast<uint32_t>((fy - fly) * 256.0f);
+    auto fetch = [&](int x, int y) -> uint32_t {
+        return (x < 0 || y < 0 || x >= width || y >= height)
+            ? 0u : pixels[static_cast<size_t>(y) * width + x];
+    };
+    const uint32_t p00 = fetch(x0, y0), p10 = fetch(x0 + 1, y0);
+    const uint32_t p01 = fetch(x0, y0 + 1), p11 = fetch(x0 + 1, y0 + 1);
+    const uint32_t w00 = (256 - wx) * (256 - wy), w10 = wx * (256 - wy);
+    const uint32_t w01 = (256 - wx) * wy, w11 = wx * wy;
+
+    // Shell drag bitmaps are premultiplied, so per-channel blending is correct.
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        const uint32_t c = (((p00 >> shift) & 0xFF) * w00 + ((p10 >> shift) & 0xFF) * w10 +
+                            ((p01 >> shift) & 0xFF) * w01 + ((p11 >> shift) & 0xFF) * w11 +
+                            0x8000u) >> 16;
+        out |= std::min<uint32_t>(c, 255u) << shift;
+    }
+    return out;
+}
+
+// Pure pixel transform: always reads the untouched `source`, writes `output`.
+bool RenderTiltedPixels(const uint32_t* source, uint32_t* output, int width, int height,
+                        float tiltX, float tiltY) {
+    const float radiansX = std::clamp(tiltX, -14.0f, 14.0f) * 0.01745329252f;
+    const float radiansY = std::clamp(tiltY, -14.0f, 14.0f) * 0.01745329252f;
+    float shearX = std::sin(radiansY) * 0.45f;
+    float shearY = std::sin(radiansX) * 0.45f;
+    float scaleY = std::cos(radiansX);
+    float scaleX = std::cos(radiansY);
+
+    // Shrink just enough that the sheared image still fits its bitmap; otherwise
+    // the corners get cut off and the clipping edge pops as the tilt changes.
+    const float halfWidth = width * 0.5f;
+    const float halfHeight = height * 0.5f;
+    const float extentX = std::fabs(scaleX) * halfWidth + std::fabs(shearX) * halfHeight;
+    const float extentY = std::fabs(shearY) * halfWidth + std::fabs(scaleY) * halfHeight;
+    const float fit = std::min(1.0f, std::min(halfWidth / extentX, halfHeight / extentY));
+    shearX *= fit; shearY *= fit; scaleX *= fit; scaleY *= fit;
+
+    const float determinant = scaleX * scaleY - shearX * shearY;
+    if (std::fabs(determinant) < 0.1f) return false;
+
+    const float invDet = 1.0f / determinant;
+    for (int y = 0; y < height; ++y) {
+        const float dy = (y + 0.5f) - halfHeight;
+        for (int x = 0; x < width; ++x) {
+            const float dx = (x + 0.5f) - halfWidth;
+            const float sx = (scaleY * dx - shearX * dy) * invDet + halfWidth;
+            const float sy = (-shearY * dx + scaleX * dy) * invDet + halfHeight;
+            output[static_cast<size_t>(y) * width + x] =
+                SampleBilinear(source, width, height, sx, sy);
+        }
+    }
+    return true;
+}
+
+// The pristine drag image of the current drag. DI_GETDRAGIMAGE can be answered many
+// times per drag (and a shell bitmap may be reused), so every request is rendered
+// from this copy and never from whatever pixels the bitmap holds right now.
+// Only touched from the shell thread that handles DI_GETDRAGIMAGE.
+struct DragBitmapCache {
+    bool valid = false;
+    bool dirty = false;       // the live bitmap currently holds a tilted frame
+    unsigned generation = 0;
+    int width = 0, height = 0;
+    std::vector<uint32_t> original;
+    std::vector<uint32_t> transformed;
+};
+
+bool TransformShellDragBitmap(SHDRAGIMAGE* dragImage, float tiltX, float tiltY) {
+    if (!dragImage || !dragImage->hbmpDragImage) return false;
+
+    BITMAP bitmap = {};
+    if (!GetObjectW(dragImage->hbmpDragImage, sizeof(bitmap), &bitmap)) return false;
+    const int width = bitmap.bmWidth;
+    const int height = std::abs(bitmap.bmHeight);
+    if (width <= 1 || height <= 1 || width > 2048 || height > 2048) return false;
+
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    static DragBitmapCache cache;
+    const unsigned generation = g_dragGeneration.load();
+    const bool identity = std::fabs(tiltX) < kTiltIdentityDegrees &&
+                          std::fabs(tiltY) < kTiltIdentityDegrees;
+
+    HDC screen = nullptr;
+
+    if (!cache.valid || cache.generation != generation ||
+        cache.width != width || cache.height != height) {
+        // First request of this drag: the bitmap is still untouched, capture it.
+        cache.valid = false;
+        cache.original.assign(static_cast<size_t>(width) * height, 0u);
+        screen = GetDC(nullptr);
+        if (!screen) return false;
+        const int copied = GetDIBits(screen, dragImage->hbmpDragImage, 0, height,
+                                     cache.original.data(), &info, DIB_RGB_COLORS);
+        if (copied != height) {
+            ReleaseDC(nullptr, screen);
+            return false;
+        }
+        ReleaseDC(nullptr, screen);
+        screen = nullptr;
+
+        bool hasAlpha = false;
+        for (uint32_t pixel : cache.original) {
+            if ((pixel >> 24) != 0) { hasAlpha = true; break; }
+        }
+        if (!hasAlpha) {
+            const uint32_t colorKey = dragImage->crColorKey & 0x00FFFFFFu;
+            for (uint32_t& pixel : cache.original) {
+                const uint32_t rgb = pixel & 0x00FFFFFFu;
+                const bool transparentKey = dragImage->crColorKey != CLR_NONE && rgb == colorKey;
+                pixel = (transparentKey ? 0u : 0xFF000000u) | rgb;
+            }
+        }
+        cache.transformed.assign(cache.original.size(), 0u);
+        cache.generation = generation;
+        cache.width = width;
+        cache.height = height;
+        cache.dirty = false;
+        cache.valid = true;
+    }
+
+    // Nothing to do while resting, unless an earlier frame left a tilt in the bitmap.
+    if (identity && !cache.dirty) {
+        if (screen) ReleaseDC(nullptr, screen);
+        return true;
+    }
+
+    const std::vector<uint32_t>* pixels = &cache.original;
+    if (!identity) {
+        if (!RenderTiltedPixels(cache.original.data(), cache.transformed.data(),
+                                width, height, tiltX, tiltY)) {
+            if (screen) ReleaseDC(nullptr, screen);
+            return false;
+        }
+        pixels = &cache.transformed;
+    }
+
+    if (!screen) screen = GetDC(nullptr);
+    if (!screen) return false;
+    const int written = SetDIBits(screen, dragImage->hbmpDragImage, 0, height,
+                                  pixels->data(), &info, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, screen);
+    if (written != height) return false;
+    cache.dirty = !identity;
+    return true;
+}
+
+LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
+                                       LPARAM lParam, DWORD_PTR refData) {
+    if (message == g_dragImageMessage && lParam && g_dragActive.load()) {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (result) {
+            SHDRAGIMAGE* dragImage = reinterpret_cast<SHDRAGIMAGE*>(lParam);
+            const float tiltX = g_tiltX.load();
+            const float tiltY = g_tiltY.load();
+
+            TransformShellDragBitmap(dragImage, tiltX, tiltY);
+        }
+        return result;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+// A real drop keeps the overlay alive so the settle animations can play (the render
+// thread ends the drag when they are done); a cancelled drag is torn down immediately.
+// The drop effect is NOT checked: moving icons inside the desktop is handled by the
+// view itself, which typically reports DROPEFFECT_NONE even though the drop worked.
+void FinishDrag(HRESULT result) {
+    if (!g_dragActive.load()) return;
+    if (result == DRAGDROP_S_DROP) {
+        if (!g_dropFinished.exchange(true)) BeginIconSettle(); // both hooks may report it
+    } else {
+        StopDrag();
+    }
+}
+
+HRESULT WINAPI SHDoDragDrop_Hook(HWND hwnd, IDataObject* dataObject,
+                                 IDropSource* dropSource, DWORD allowedEffects,
+                                 DWORD* effect) {
+    bool subclassed = false;
+    if (hwnd && IsWindow(hwnd) && g_dragImageMessage) {
+        subclassed = WindhawkUtils::SetWindowSubclassFromAnyThread(
+            hwnd, DragImageSubclassProc, kDragImageSubclassId);
+    }
+
+    const HRESULT result = SHDoDragDrop_Original(
+        hwnd, dataObject, dropSource, allowedEffects, effect);
+
+    if (subclassed && hwnd && IsWindow(hwnd)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(hwnd, DragImageSubclassProc);
+    }
+    FinishDrag(result);
+    return result;
+}
+
+HRESULT WINAPI DoDragDrop_Hook(IDataObject* dataObject, IDropSource* dropSource,
+                               DWORD allowedEffects, DWORD* effect) {
+    const HRESULT result = DoDragDrop_Original(dataObject, dropSource, allowedEffects, effect);
+    FinishDrag(result);
+    return result;
+}
+
+void RediscoverDesktop() {
+    HWND defView = nullptr;
+    HWND listView = nullptr;
+    if (!FindDesktopViews(&defView, &listView)) return;
+    if (defView == g_defView.load() && listView == g_listView.load()) return;
+
+    HWND old = g_defView.exchange(defView);
+    if (old && IsWindow(old)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(old, DefViewSubclassProc);
+    }
+    g_listView = listView;
+    WindhawkUtils::SetWindowSubclassFromAnyThread(defView, DefViewSubclassProc, kSubclassId);
+}
+
+DWORD WINAPI RenderThread(LPVOID) {
+    InitializeRenderer();
+    ULONGLONG lastDiscovery = 0;
+
+    while (g_running.load()) {
+        const ULONGLONG now = GetTickCount64();
+        UpdateIconSettle(now);
+        if (now - lastDiscovery >= 1000) {
+            RediscoverDesktop();
+            lastDiscovery = now;
+        }
+
+        if (g_dragActive.load()) {
+            const int button = g_dragButton.load();
+            if (!g_dropFinished.load() && (GetAsyncKeyState(button) & 0x8000)) {
+                g_releaseTick = 0;
+            } else {
+                ULONGLONG released = g_releaseTick.load();
+                if (!released) {
+                    GetCursorPos(&g_releaseCursor); // freeze before publishing the tick
+                    g_releaseTick = now;
+                } else if (now - released >= kReleaseHoldMs) {
+                    StopDrag();
+                }
+            }
+
+            if (g_dragActive.load()) {
+                RenderGrid();
+                const ULONGLONG elapsed = GetTickCount64() - now;
+                if (elapsed < static_cast<ULONGLONG>(kFrameIntervalMs)) {
+                    Sleep(static_cast<DWORD>(kFrameIntervalMs - elapsed));
+                }
+                continue;
+            }
+        }
+
+        HideOverlay();
+        Sleep(20);
+    }
+
+    HideOverlay();
+    return 0;
+}
+
+} // namespace
+
+BOOL Wh_ModInit() {
+    g_running = true;
+
+    HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
+    g_doDragDropTarget = ole32
+        ? reinterpret_cast<void*>(GetProcAddress(ole32, "DoDragDrop"))
+        : nullptr;
+    if (!g_doDragDropTarget ||
+        !Wh_SetFunctionHook(g_doDragDropTarget,
+                            reinterpret_cast<void*>(DoDragDrop_Hook),
+                            reinterpret_cast<void**>(&DoDragDrop_Original))) {
+        return FALSE;
+    }
+
+    g_dragImageMessage = RegisterWindowMessageW(DI_GETDRAGIMAGE);
+    HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
+    g_shDoDragDropTarget = shell32
+        ? reinterpret_cast<void*>(GetProcAddress(shell32, "SHDoDragDrop"))
+        : nullptr;
+    if (g_shDoDragDropTarget) {
+        Wh_SetFunctionHook(g_shDoDragDropTarget,
+                           reinterpret_cast<void*>(SHDoDragDrop_Hook),
+                           reinterpret_cast<void**>(&SHDoDragDrop_Original));
+    }
+
+    RediscoverDesktop();
+    g_worker = CreateThread(nullptr, 0, RenderThread, nullptr, 0, nullptr);
+    return g_worker != nullptr;
+}
+
+void Wh_ModAfterInit() {
+    RediscoverDesktop();
+}
+
+void Wh_ModUninit() {
+    g_running = false;
+    g_dragActive = false;
+    g_draggedIconOffsets.clear();
+    g_targetAnimations.clear();
+    g_dragImageMessage = 0;
+
+    if (g_shDoDragDropTarget) {
+        Wh_RemoveFunctionHook(g_shDoDragDropTarget);
+        g_shDoDragDropTarget = nullptr;
+        SHDoDragDrop_Original = nullptr;
+    }
+
+    if (g_doDragDropTarget) {
+        Wh_RemoveFunctionHook(g_doDragDropTarget);
+        g_doDragDropTarget = nullptr;
+    }
+
+    if (g_worker) {
+        WaitForSingleObject(g_worker, 3000);
+        CloseHandle(g_worker);
+        g_worker = nullptr;
+    }
+
+    FinishIconSettle(); // leave icons exactly where Explorer put them
+
+    HWND defView = g_defView.exchange(nullptr);
+    if (defView && IsWindow(defView)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(defView, DefViewSubclassProc);
+    }
+
+    if (g_overlay) {
+        DestroyWindow(g_overlay);
+        g_overlay = nullptr;
+    }
+
+    ReleaseGpuResources();
+    DestroyOverlay();
+    if (g_d2dFactory) {
+        g_d2dFactory->Release();
+        g_d2dFactory = nullptr;
+    }
+    if (g_d2dFactory1) {
+        g_d2dFactory1->Release();
+        g_d2dFactory1 = nullptr;
+    }
+
+    g_surface.Destroy();
+    g_surfaceWidth = 0;
+    g_surfaceHeight = 0;
+}
