@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - "README.MD"
-      - "Desktop_Environment.wh.cpp"
+      - "Overhaulded_Desktop_Grid.wh.cpp"
       - ".github/workflows/sync-windhawk-readme.yml"
 
 permissions:
@@ -28,14 +28,14 @@ jobs:
           from pathlib import Path
           import re
 
-          readme_path = Path("README.md")
-          mod_path = Path("Desktop_Environment.wh.cpp")
+          readme_path = Path("README.MD")
+          mod_path = Path("Overhaulded_Desktop_Grid.wh.cpp")
 
           if not readme_path.exists():
               raise SystemExit("ERROR: README.MD no existe.")
 
           if not mod_path.exists():
-              raise SystemExit("ERROR: Desktop_Enviroment.wh.cpp no existe.")
+              raise SystemExit("ERROR: Archivo.wh.cpp no existe.")
 
           readme = readme_path.read_text(encoding="utf-8")
           mod = mod_path.read_text(encoding="utf-8")
@@ -45,12 +45,12 @@ jobs:
 
           if start_marker not in mod:
               raise SystemExit(
-                  "ERROR: No se encontró // ==WindhawkModReadme==."
+                  "ERROR: No se encontró // ==WindhawkModReadme== (va al principio)."
               )
 
           if end_marker not in mod:
               raise SystemExit(
-                  "ERROR: No se encontró // ==/WindhawkModReadme==."
+                  "ERROR: No se encontró // ==/WindhawkModReadme== (va al final)."
               )
 
           # Convertir listas Markdown que usan "*" al formato "-".
@@ -85,15 +85,15 @@ jobs:
           )
 
           if new_mod == mod:
-              print("README Already Done")
+              print("README ya está sincronizado.")
           else:
               mod_path.write_text(new_mod, encoding="utf-8")
-              print("README Done.")
+              print("README sincronizado correctamente.")
 
       - name: Commit synchronized README
         shell: bash
         run: |
-          if git diff --quiet --Desktop_Environment.wh.cpp; then
+          if git diff --quiet -- Overhaulded_Desktop_Grid.wh.cpp; then
             echo "No hay cambios que guardar."
             exit 0
           fi
