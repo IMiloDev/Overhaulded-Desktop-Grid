@@ -5,13 +5,15 @@
 // @version         1.0.0
 // @author          IMiloDev
 // @github          https://github.com/IMiloDev
-// @homepage        https://github.com/IMiloDev/Modern-Desktop-Environment-Repo
+// @homepage        https://github.com/IMiloDev/Overhaulded-Desktop-Grid
 // @include         explorer.exe
 // @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -lshell32 -lshlwapi
 // ==/WindhawkMod==
-// ==WindhawkModReadme==
+// ==/WindhawkModReadme==
 /*
 */
+// ==/WindhawkModReadme==
+
 
 #include <windhawk_utils.h>
 
