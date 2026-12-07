@@ -47,7 +47,7 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ## Preview
 <p align="center">
-  <em>Icon Dragging</em>
+  <strong>Icon Dragging</strong>
 </p>
 
 <p align="center">
@@ -65,7 +65,7 @@ Subtle visual details that give the desktop a more refined appearance.
 </p>
 
 <p align="center">
-  <img src="assets/ColorSheme.png" alt="Icon Settling preview" width="850">
+  <img src="assets/Colorsheme.png" alt="Icon Settling preview" width="850">
 </p>
 ---
 
