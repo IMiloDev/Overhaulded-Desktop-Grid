@@ -5,7 +5,7 @@ on:
     branches:
       - main
     paths:
-      - "README.md"
+      - "README.MD"
       - "Desktop_Environment.wh.cpp"
       - ".github/workflows/sync-windhawk-readme.yml"
 
