@@ -14,16 +14,11 @@
 # Modern Desktop Environment Manage
 
 A visual enhancement for the Windows desktop, bringing a more dynamic and polished experience to desktop icon management.
+ 
 
-Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
+![Modern Desktop Environment Manage](assets/thumbnail.png)
 
-<p align="center">
-  <img src="assets/thumbnail.png" alt="Modern Desktop Environment Manage" width="900">
-</p>
-
-<p align="center">
-  <strong>Designed to make the Windows desktop feel more responsive, organized, and alive.</strong>
-</p>
+**Designed to make the Windows desktop feel more responsive, organized, and alive.**
 
 ---
 
@@ -60,33 +55,25 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ## Preview
 
-<p align="center">
-  <img src="assets/Icon_Drag.webp" alt="Desktop Grid preview" width="850">
-</p>
+![Desktop Grid preview](assets/Icon_Drag.webp)
 
-<p align="center">
-  <strong>Icon Dragging</strong>
-</p>
+**Icon Dragging**
 
-<p align="center">
-  <img src="assets/Colorsheme.png" alt="Color Scheme preview" width="120">
-</p>
+![Color Scheme preview](assets/Colorsheme.png)
 
-<p align="center">
-  <strong>Color Scheme</strong>
-  <br><br>
-  🟥: Recycle Bin
-  <br>
-  🟨: Cell occupied by a folder
-  <br>
-  🟦: Occupied cell by another stuff.
-</p>
+**Color Scheme**
+
+- 🟥 **Red:** Recycle Bin
+- 🟨 **Yellow:** Cell occupied by a folder
+- 🟦 **Blue:** Cell occupied by another item
 
 ---
 
 ## License
 
 See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid/blob/main/LICENSE) file for the complete license text.
+
+![TheFirstLastLarp](assets/Anothershit.gif)
 */
 // ==/WindhawkModReadme==
 // ==WindhawkModSettings==
