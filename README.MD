@@ -46,24 +46,29 @@ Subtle visual details that give the desktop a more refined appearance.
 ---
 
 ## Preview
+<p align="center">
+  <em>Icon Dragging</em>
+</p>
 
 <p align="center">
   <img src="assets/Icon_Drag.webp" alt="Desktop Grid preview" width="850">
 </p>
 
 <p align="center">
-  <em>Desktop Grid</em>
+  <strong>Color Scheme</strong>
+  <br><br>
+  🟥: Recycle Bin
+  <br>
+  🟨: Cell occupied by a folder
+  <br>
+  🟦: Occupied cell by another stuff.
 </p>
 
 <p align="center">
-  <img src="assets/icon-settling.webp" alt="Icon Settling preview" width="850">
-</p>
-
-<p align="center">
-  <em>Icon Settling</em>
+  <img src="assets/ColorSheme.png" alt="Icon Settling preview" width="850">
 </p>
 ---
 
 ## License
 
-See the [LICENSE](https://github.com/IMiloDev/OverhauldedWin/blob/main/LICENSE) file for the complete license text.
+See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid/blob/main/LICENSE) file for the complete license text.
