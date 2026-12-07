@@ -14,6 +14,46 @@
 -
 */
 // ==/WindhawkModReadme==
+// ==WindhawkModSettings==
+/*
+- DesktopGrid:
+  - EnableDesktopGrid: true
+    $name: Enable Desktop Grid
+    $description: Show the proximity-based desktop grid while dragging icons.
+  - GridOpacity: 100
+    $name: Grid Opacity
+    $description: Adjust the opacity of the grid highlights.
+    #! $min: 0
+    #! $max: 100
+    #! $format: slider
+  - FolderHighlight: true
+    $name: Folder Highlight
+    $description: Highlight folders as special drop targets.
+  - OccupiedCellHighlight: true
+    $name: Occupied Cell Highlight
+    $description: Highlight cells occupied by desktop items.
+- DragAndDrop:
+  - IconTilt: true
+    $name: Icon Tilt
+    $description: Apply subtle directional tilt to the native drag image.
+- IconSettling:
+  - EnableIconSettling: true
+    $name: Enable Icon Settling
+    $description: Animate icons into their final grid positions after dropping them on the desktop.
+  - IconSettleDuration: 260
+    $name: Animation Duration
+    $description: Duration of the icon settling animation in milliseconds.
+    #! $min: 100
+    #! $max: 1000
+    #! $format: slider
+  - IconSettleFrameRate: '60'
+    $name: Animation Frame Rate
+    $description: Target frame rate for the icon settling animation.
+    $options:
+    - '30': 30 FPS
+    - '60': 60 FPS
+*/
+// ==/WindhawkModSettings==
 
 #include <windhawk_utils.h>
 
@@ -27,6 +67,7 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <ole2.h>
+#include <exdisp.h>
 #include <shlobj.h>
 #include <knownfolders.h>
 #include <shlwapi.h>
@@ -70,7 +111,7 @@ constexpr float kTiltIdentityDegrees = 0.05f;
 constexpr float kAppearMs = 200.0f;
 constexpr float kAppearStaggerMs = 40.0f;
 constexpr float kSettleMs = 300.0f;
-constexpr float kIconSettleMs = 260.0f;
+constexpr int kDefaultIconSettleMs = 260;
 constexpr float kWhiteboardFadeMs = 300.0f;
 constexpr float kFolderDropAnimationMs = 560.0f;
 constexpr ULONGLONG kReleaseHoldMs = 820;
@@ -133,6 +174,14 @@ std::atomic<int> g_dragButton{VK_LBUTTON};
 std::atomic<ULONGLONG> g_releaseTick{0};
 std::atomic<bool> g_alignToGridEnabled{false};
 std::atomic<bool> g_whiteboardDrawn{false};
+std::atomic<bool> g_desktopGridEnabled{true};
+std::atomic<int> g_gridOpacity{100};
+std::atomic<bool> g_folderHighlightEnabled{true};
+std::atomic<bool> g_occupiedCellHighlightEnabled{true};
+std::atomic<bool> g_iconTiltEnabled{true};
+std::atomic<bool> g_iconSettlingEnabled{true};
+std::atomic<int> g_iconSettleDurationMs{kDefaultIconSettleMs};
+std::atomic<int> g_iconSettleFrameRate{60};
 
 HANDLE g_worker = nullptr;
 HWND g_overlay = nullptr;
@@ -571,6 +620,8 @@ struct DropTarget {
 SRWLOCK g_dropTargetLock = SRWLOCK_INIT;
 std::vector<DropTarget> g_dropTargets;
 std::vector<POINT> g_folderCells;
+std::vector<RECT> g_folderDropRects;
+std::vector<POINT> g_recycleBinCells;
 std::vector<POINT> g_occupiedCells;
 
 
@@ -620,6 +671,33 @@ SHDoDragDrop_t SHDoDragDrop_Original = nullptr;
 void* g_doDragDropTarget = nullptr;
 void* g_shDoDragDropTarget = nullptr;
 constexpr UINT_PTR kDragImageSubclassId = 0x4F444748;
+
+LONGLONG GetIconSettleFrameInterval100ns() {
+    return g_iconSettleFrameRate.load() == 30 ? 333333 : kIconSettleFrameInterval100ns;
+}
+
+int GetIconSettleDurationMs() {
+    return g_iconSettleDurationMs.load();
+}
+
+void LoadSettings() {
+    g_desktopGridEnabled.store(Wh_GetIntSetting(L"DesktopGrid.EnableDesktopGrid") != 0);
+    g_gridOpacity.store(std::clamp(Wh_GetIntSetting(L"DesktopGrid.GridOpacity"), 0, 100));
+    g_folderHighlightEnabled.store(Wh_GetIntSetting(L"DesktopGrid.FolderHighlight") != 0);
+    g_occupiedCellHighlightEnabled.store(Wh_GetIntSetting(L"DesktopGrid.OccupiedCellHighlight") != 0);
+    g_iconTiltEnabled.store(Wh_GetIntSetting(L"DragAndDrop.IconTilt") != 0);
+    g_iconSettlingEnabled.store(Wh_GetIntSetting(L"IconSettling.EnableIconSettling") != 0);
+    g_iconSettleDurationMs.store(std::clamp(
+        Wh_GetIntSetting(L"IconSettling.IconSettleDuration"), 100, 1000));
+    PCWSTR frameRate = Wh_GetStringSetting(L"IconSettling.IconSettleFrameRate");
+    const bool use30Fps = frameRate && wcscmp(frameRate, L"30") == 0;
+    Wh_FreeStringSetting(frameRate);
+    g_iconSettleFrameRate.store(use30Fps ? 30 : 60);
+    if (!g_iconTiltEnabled.load()) {
+        g_tiltX.store(0.0f);
+        g_tiltY.store(0.0f);
+    }
+}
 
 bool FindDesktopViews(HWND* defView, HWND* listView) {
     *defView = nullptr;
@@ -1121,6 +1199,11 @@ bool RenderDropAnimation(ULONGLONG now) {
 }
 
 void RenderGrid() {
+    if (!g_desktopGridEnabled.load()) {
+        g_hasLastScene = false;
+        HideOverlay();
+        return;
+    }
     if (!g_overlay || g_draggedIconOffsets.empty()) return;
 
     const unsigned generation = g_dragGeneration.load();
@@ -1144,7 +1227,12 @@ void RenderGrid() {
         GetCursorPos(&cursor);
     }
 
-    UpdateTilt(cursor);
+    if (g_iconTiltEnabled.load()) {
+        UpdateTilt(cursor);
+    } else {
+        g_tiltX.store(0.0f);
+        g_tiltY.store(0.0f);
+    }
 
     const float fitTolerance = 4.0f;
     const float gridShiftY = static_cast<float>(
@@ -1310,6 +1398,10 @@ void RenderGrid() {
     sceneHash = MixSceneHash(sceneHash, g_baseCenter.y);
     sceneHash = MixSceneHash(sceneHash, g_pitchX);
     sceneHash = MixSceneHash(sceneHash, g_pitchY);
+    sceneHash = MixSceneHash(sceneHash, g_gridOpacity.load());
+    sceneHash = MixSceneHash(sceneHash, g_folderHighlightEnabled.load());
+    sceneHash = MixSceneHash(sceneHash, g_occupiedCellHighlightEnabled.load());
+    sceneHash = MixSceneHash(sceneHash, g_iconTiltEnabled.load());
     sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.left);
     sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.top);
     sceneHash = MixSceneHash(sceneHash, g_itemBoundsOffset.right);
@@ -1327,6 +1419,10 @@ void RenderGrid() {
         sceneHash = MixSceneHash(sceneHash, cell.y);
     }
     for (const POINT& cell : g_folderCells) {
+        sceneHash = MixSceneHash(sceneHash, cell.x);
+        sceneHash = MixSceneHash(sceneHash, cell.y);
+    }
+    for (const POINT& cell : g_recycleBinCells) {
         sceneHash = MixSceneHash(sceneHash, cell.x);
         sceneHash = MixSceneHash(sceneHash, cell.y);
     }
@@ -1386,8 +1482,14 @@ void RenderGrid() {
             }
 
             const bool isDropCell = targetIndex >= 0;
-            const bool isOccupied = ContainsCell(occupiedCells, cellX, cellY);
-            const bool isFolder = ContainsCell(g_folderCells, cellX, cellY);
+            const bool occupiedHighlightEnabled =
+                g_occupiedCellHighlightEnabled.load();
+            const bool isOccupied = occupiedHighlightEnabled &&
+                ContainsCell(occupiedCells, cellX, cellY);
+            const bool isRecycleBin = occupiedHighlightEnabled &&
+                ContainsCell(g_recycleBinCells, cellX, cellY);
+            const bool isFolder = g_folderHighlightEnabled.load() &&
+                ContainsCell(g_folderCells, cellX, cellY);
             if (isDropCell) proximity = std::max(proximity, 0.96f);
             if (proximity <= 0.015f) continue;
 
@@ -1409,7 +1511,11 @@ void RenderGrid() {
             }
 
 
-            if (isFolder) {
+            if (isRecycleBin) {
+                fillAlpha = isDropCell ? 50.0f : 4.0f + 46.0f * proximity;
+                borderAlpha = isDropCell ? 200.0f : 6.0f + 194.0f * proximity;
+                cellBorder = std::max(cellBorder, border * 1.75f);
+            } else if (isFolder) {
                 fillAlpha = isDropCell ? 50.0f : 4.0f + 46.0f * proximity;
                 borderAlpha = isDropCell ? 200.0f : 6.0f + 194.0f * proximity;
                 cellBorder = std::max(cellBorder, border * 1.45f);
@@ -1435,8 +1541,9 @@ void RenderGrid() {
             }
             if (presence <= 0.01f) continue;
             squareSize *= 0.88f + 0.12f * presence;
-            fillAlpha *= presence;
-            borderAlpha *= presence;
+            const float configuredOpacity = g_gridOpacity.load() / 100.0f;
+            fillAlpha *= presence * configuredOpacity;
+            borderAlpha *= presence * configuredOpacity;
 
             const float halfSize = squareSize * 0.5f;
             const float centerX = g_gpuRenderer
@@ -1457,9 +1564,12 @@ void RenderGrid() {
                 radius
             };
 
-            const float red = 1.0f;
-            const float green = isFolder ? 0.58f : (isOccupied ? 0.025f : 1.0f);
-            const float blue = isFolder ? 0.0f : (isOccupied ? 0.025f : 1.0f);
+            const float red = isRecycleBin ? 1.0f : (isFolder ? 1.0f :
+                (isOccupied ? 0.08f : 1.0f));
+            const float green = isRecycleBin ? 0.08f : (isFolder ? 0.72f :
+                (isOccupied ? 0.42f : 1.0f));
+            const float blue = isRecycleBin ? 0.08f : (isFolder ? 0.0f :
+                (isOccupied ? 1.0f : 1.0f));
             g_fillBrush->SetColor(D2D1::ColorF(
                 red, green, blue,
                 std::clamp(fillAlpha / 255.0f, 0.0f, 1.0f)));
@@ -1526,6 +1636,8 @@ void StopDrag() {
     g_whiteboardDrawn = false;
     g_draggedIconOffsets.clear();
     g_folderCells.clear();
+    g_folderDropRects.clear();
+    g_recycleBinCells.clear();
     g_occupiedCells.clear();
     g_targetAnimations.clear();
     g_lastCursorQpc = 0;
@@ -1584,36 +1696,144 @@ POINT GetDesktopGridOrigin(HWND listView, POINT referenceCenter) {
     };
 }
 
-bool IsDesktopFolderItem(HWND listView, int index, IShellFolder* desktopFolder) {
-    if (!desktopFolder) return false;
+class ScopedComInitialization {
+public:
+    ScopedComInitialization()
+        : m_result(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
 
-    wchar_t itemName[MAX_PATH] = {};
-    LVITEMW item = {};
-    item.iSubItem = 0;
-    item.pszText = itemName;
-    item.cchTextMax = MAX_PATH;
-    if (!SendMessageW(listView, LVM_GETITEMTEXTW, index,
-                      reinterpret_cast<LPARAM>(&item))) return false;
+    ~ScopedComInitialization() {
+        if (SUCCEEDED(m_result)) CoUninitialize();
+    }
 
-    ULONG eaten = 0;
-    PIDLIST_RELATIVE childPidl = nullptr;
-    SFGAOF attributes = SFGAO_FOLDER | SFGAO_DROPTARGET;
-    const HRESULT parsed = desktopFolder->ParseDisplayName(
-        listView, nullptr, itemName, &eaten, &childPidl, &attributes);
-    if (FAILED(parsed) || !childPidl) return false;
+    bool IsAvailable() const {
+        return SUCCEEDED(m_result) || m_result == RPC_E_CHANGED_MODE;
+    }
 
-    const bool isFolder = (attributes & SFGAO_FOLDER) != 0;
-    CoTaskMemFree(childPidl);
-    return isFolder;
+private:
+    HRESULT m_result;
+};
+
+HRESULT GetDesktopFolderView(IFolderView** folderView) {
+    if (!folderView) return E_POINTER;
+    *folderView = nullptr;
+
+    IShellWindows* shellWindows = nullptr;
+    IDispatch* desktopDispatch = nullptr;
+    IServiceProvider* serviceProvider = nullptr;
+    IShellBrowser* shellBrowser = nullptr;
+    IShellView* shellView = nullptr;
+
+    HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
+        IID_IShellWindows, reinterpret_cast<void**>(&shellWindows));
+    if (SUCCEEDED(hr)) {
+        VARIANT location = {};
+        location.vt = VT_I4;
+        location.lVal = CSIDL_DESKTOP;
+        VARIANT root = {};
+        root.vt = VT_EMPTY;
+        long desktopWindow = 0;
+        hr = shellWindows->FindWindowSW(&location, &root, SWC_DESKTOP,
+            &desktopWindow, SWFO_NEEDDISPATCH, &desktopDispatch);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = desktopDispatch->QueryInterface(IID_IServiceProvider,
+            reinterpret_cast<void**>(&serviceProvider));
+    }
+    if (SUCCEEDED(hr)) {
+        hr = serviceProvider->QueryService(SID_STopLevelBrowser,
+            IID_IShellBrowser, reinterpret_cast<void**>(&shellBrowser));
+    }
+    if (SUCCEEDED(hr)) hr = shellBrowser->QueryActiveShellView(&shellView);
+    if (SUCCEEDED(hr)) {
+        hr = shellView->QueryInterface(IID_IFolderView,
+            reinterpret_cast<void**>(folderView));
+    }
+
+    if (shellView) shellView->Release();
+    if (shellBrowser) shellBrowser->Release();
+    if (serviceProvider) serviceProvider->Release();
+    if (desktopDispatch) desktopDispatch->Release();
+    if (shellWindows) shellWindows->Release();
+    return hr;
+}
+
+struct RecycleBinIdentity {
+    PIDLIST_ABSOLUTE absolutePidl = nullptr;
+    IShellFolder* parentFolder = nullptr;
+    PCUITEMID_CHILD childPidl = nullptr;
+
+    ~RecycleBinIdentity() {
+        if (parentFolder) parentFolder->Release();
+        if (absolutePidl) CoTaskMemFree(absolutePidl);
+    }
+
+    bool Initialize() {
+        if (FAILED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder,
+                KF_FLAG_DEFAULT, nullptr, &absolutePidl))) {
+            return false;
+        }
+
+        if (FAILED(SHBindToParent(absolutePidl, IID_IShellFolder,
+                reinterpret_cast<void**>(&parentFolder), &childPidl))) {
+            CoTaskMemFree(absolutePidl);
+            absolutePidl = nullptr;
+            childPidl = nullptr;
+            return false;
+        }
+
+        return true;
+    }
+
+    bool Matches(PCUITEMID_CHILD itemPidl) const {
+        if (!parentFolder || !childPidl || !itemPidl) return false;
+        const HRESULT comparison = parentFolder->CompareIDs(0, itemPidl, childPidl);
+        return SUCCEEDED(comparison) && HRESULT_CODE(comparison) == 0;
+    }
+};
+
+bool IsDesktopFolderItem(IFolderView* folderView,
+                         IShellFolder* desktopFolder,
+                         int index,
+                         const RecycleBinIdentity* recycleBin,
+                         bool* isRecycleBinItem = nullptr) {
+    if (isRecycleBinItem) *isRecycleBinItem = false;
+    if (!folderView || !desktopFolder) return false;
+
+    PITEMID_CHILD itemPidl = nullptr;
+    if (FAILED(folderView->Item(index, &itemPidl)) || !itemPidl) return false;
+
+    const bool isRecycleBin = recycleBin && recycleBin->Matches(itemPidl);
+    if (isRecycleBinItem) *isRecycleBinItem = isRecycleBin;
+    bool isFolder = false;
+    if (!isRecycleBin) {
+        PCUITEMID_CHILD children[] = {itemPidl};
+        SFGAOF attributes = SFGAO_FOLDER;
+        if (SUCCEEDED(desktopFolder->GetAttributesOf(
+                ARRAYSIZE(children), children, &attributes))) {
+            isFolder = (attributes & SFGAO_FOLDER) != 0;
+        }
+    }
+
+    CoTaskMemFree(itemPidl);
+    return isRecycleBin || isFolder;
 }
 
 void CacheFolderCells(HWND listView, int draggedIndex) {
     g_folderCells.clear();
+    g_folderDropRects.clear();
+    g_recycleBinCells.clear();
     g_occupiedCells.clear();
     if (!listView || !IsWindow(listView)) return;
 
+    ScopedComInitialization com;
+    IFolderView* folderView = nullptr;
     IShellFolder* desktopFolder = nullptr;
-    SHGetDesktopFolder(&desktopFolder);
+    RecycleBinIdentity recycleBin;
+    const bool haveView = com.IsAvailable() &&
+        SUCCEEDED(GetDesktopFolderView(&folderView)) && folderView &&
+        SUCCEEDED(folderView->GetFolder(IID_IShellFolder,
+            reinterpret_cast<void**>(&desktopFolder))) && desktopFolder;
+    const bool haveRecycleBin = haveView && recycleBin.Initialize();
 
     const int itemCount = static_cast<int>(SendMessageW(
         listView, LVM_GETITEMCOUNT, 0, 0));
@@ -1641,12 +1861,31 @@ void CacheFolderCells(HWND listView, int draggedIndex) {
             static_cast<float>(center.y - g_baseCenter.y) / g_pitchY));
         const POINT cell = {cellX, cellY};
         g_occupiedCells.push_back(cell);
-        if (desktopFolder && IsDesktopFolderItem(listView, index, desktopFolder)) {
+        bool isRecycleBin = false;
+        const bool isFolder = haveView && IsDesktopFolderItem(folderView,
+            desktopFolder, index, haveRecycleBin ? &recycleBin : nullptr,
+            &isRecycleBin);
+        if (isRecycleBin) g_recycleBinCells.push_back(cell);
+        if (isFolder) {
             g_folderCells.push_back(cell);
+            RECT bounds = {};
+            bounds.left = LVIR_BOUNDS;
+            if (SendMessageW(listView, LVM_GETITEMRECT, index,
+                             reinterpret_cast<LPARAM>(&bounds))) {
+                POINT topLeft = {bounds.left, bounds.top};
+                POINT bottomRight = {bounds.right, bounds.bottom};
+                if (ClientToScreen(listView, &topLeft) &&
+                    ClientToScreen(listView, &bottomRight)) {
+                    bounds = {topLeft.x, topLeft.y,
+                              bottomRight.x, bottomRight.y};
+                    g_folderDropRects.push_back(bounds);
+                }
+            }
         }
     }
 
     if (desktopFolder) desktopFolder->Release();
+    if (folderView) folderView->Release();
     std::sort(g_occupiedCells.begin(), g_occupiedCells.end(), CellPointLess);
     std::sort(g_folderCells.begin(), g_folderCells.end(), CellPointLess);
 }
@@ -1665,31 +1904,6 @@ ULONGLONG g_iconSettleStart = 0;
 LARGE_INTEGER g_iconSettleStartQpc = {};
 LARGE_INTEGER g_iconSettleQpcFrequency = {};
 bool g_iconSettleRestoreSnap = false;
-LARGE_INTEGER g_iconSettleLastFrameQpc = {};
-LARGE_INTEGER g_iconSettleLastProducerQpc = {};
-LARGE_INTEGER g_iconSettlePaintTrackingUntilQpc = {};
-LARGE_INTEGER g_iconSettleLastPaintQpc = {};
-uint64_t g_iconSettleFrameMessagesSincePaint = 0;
-uint64_t g_iconSettlePaintCount = 0;
-LONGLONG g_iconSettlePaintTotalTicks = 0;
-LONGLONG g_iconSettlePaintMaxTicks = 0;
-LONGLONG g_iconSettlePaintMaxGapTicks = 0;
-uint64_t g_iconSettlePaintGapCount = 0;
-uint64_t g_iconSettlePaintSlowCount = 0;
-uint64_t g_iconSettleWakeCount = 0;
-LONGLONG g_iconSettleWakeTotalTicks = 0;
-LONGLONG g_iconSettleWakeMaxTicks = 0;
-LONGLONG g_iconSettleWaitTotalTicks = 0;
-LONGLONG g_iconSettleWaitMaxTicks = 0;
-LONGLONG g_iconSettleArmTotalTicks = 0;
-LONGLONG g_iconSettleArmMaxTicks = 0;
-uint64_t g_iconSettleTimerWaitCount = 0;
-LARGE_INTEGER g_iconSettleLastLoopQpc = {};
-LARGE_INTEGER g_iconSettleLastWaitReturnQpc = {};
-uint64_t g_iconSettleMeasuredFrames = 0;
-uint64_t g_iconSettleLateFrames = 0;
-LONGLONG g_iconSettleTotalFrameTicks = 0;
-LONGLONG g_iconSettleMaxFrameTicks = 0;
 
 constexpr UINT kIconSettleFrameMessage = WM_APP + 0x3A1;
 constexpr UINT_PTR kIconSettleSubclassId = 0x4F444749;
@@ -1701,7 +1915,6 @@ struct IconSettleFrameItem {
 
 SRWLOCK g_iconSettleFrameLock = SRWLOCK_INIT;
 std::vector<IconSettleFrameItem> g_pendingIconSettleFrame;
-LARGE_INTEGER g_pendingIconSettlePostQpc = {};
 bool g_pendingIconSettleRestoreSnap = false;
 bool g_iconSettleFrameMessagePending = false;
 std::atomic<bool> g_iconSettleSubclassInstalled{false};
@@ -1711,91 +1924,23 @@ LRESULT CALLBACK IconSettleSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                                         DWORD_PTR refData) {
     (void)uIdSubclass;
     (void)refData;
-
-    if (message == WM_PAINT && hwnd == g_listView.load()) {
-        LARGE_INTEGER paintStart = {};
-        LARGE_INTEGER paintEnd = {};
-        LARGE_INTEGER previousPaint = {};
-        const bool trackPaint = g_iconSettleQpcFrequency.QuadPart > 0 &&
-            QueryPerformanceCounter(&paintStart) &&
-            paintStart.QuadPart <= g_iconSettlePaintTrackingUntilQpc.QuadPart;
-        if (trackPaint) previousPaint = g_iconSettleLastPaintQpc;
-
-        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
-
-        if (trackPaint && QueryPerformanceCounter(&paintEnd)) {
-            const LONGLONG costTicks = paintEnd.QuadPart - paintStart.QuadPart;
-            const LONGLONG gapTicks = previousPaint.QuadPart > 0
-                ? paintStart.QuadPart - previousPaint.QuadPart : 0;
-            g_iconSettlePaintTotalTicks += costTicks;
-            g_iconSettlePaintMaxTicks = std::max(g_iconSettlePaintMaxTicks, costTicks);
-            if (gapTicks > 0) {
-                ++g_iconSettlePaintGapCount;
-                g_iconSettlePaintMaxGapTicks = std::max(g_iconSettlePaintMaxGapTicks, gapTicks);
-            }
-            if (costTicks * 1000 > g_iconSettleQpcFrequency.QuadPart * 8) {
-                ++g_iconSettlePaintSlowCount;
-            }
-            g_iconSettleLastPaintQpc = paintStart;
-            ++g_iconSettlePaintCount;
-            ++g_iconSettleFrameMessagesSincePaint;
-        }
-        return result;
-    }
-
     if (message != kIconSettleFrameMessage) {
         return DefSubclassProc(hwnd, message, wParam, lParam);
     }
     if (hwnd != g_listView.load()) return 0;
 
     std::vector<IconSettleFrameItem> frame;
-    LARGE_INTEGER postQpc = {};
     bool restoreSnap = false;
     AcquireSRWLockExclusive(&g_iconSettleFrameLock);
     frame.swap(g_pendingIconSettleFrame);
-    postQpc = g_pendingIconSettlePostQpc;
-    g_pendingIconSettlePostQpc = {};
     restoreSnap = g_pendingIconSettleRestoreSnap;
     g_pendingIconSettleRestoreSnap = false;
     g_iconSettleFrameMessagePending = false;
     ReleaseSRWLockExclusive(&g_iconSettleFrameLock);
 
-    LARGE_INTEGER messageQpc = {};
-    QueryPerformanceCounter(&messageQpc);
-    ++g_iconSettleFrameMessagesSincePaint;
-    const double queueDelayMs = g_iconSettleQpcFrequency.QuadPart > 0 &&
-        postQpc.QuadPart > 0
-        ? static_cast<double>(messageQpc.QuadPart - postQpc.QuadPart) * 1000.0 /
-            static_cast<double>(g_iconSettleQpcFrequency.QuadPart)
-        : 0.0;
-
-    LARGE_INTEGER procStart = {};
-    LARGE_INTEGER procEnd = {};
-    QueryPerformanceCounter(&procStart);
-    LONGLONG itemTotalTicks = 0;
-    LONGLONG itemMaxTicks = 0;
     for (const IconSettleFrameItem& item : frame) {
-        LARGE_INTEGER itemStart = {};
-        LARGE_INTEGER itemEnd = {};
-        QueryPerformanceCounter(&itemStart);
         DefSubclassProc(hwnd, LVM_SETITEMPOSITION, item.index,
                         MAKELPARAM(item.pos.x, item.pos.y));
-        QueryPerformanceCounter(&itemEnd);
-        const LONGLONG itemTicks = itemEnd.QuadPart - itemStart.QuadPart;
-        itemTotalTicks += itemTicks;
-        itemMaxTicks = std::max(itemMaxTicks, itemTicks);
-    }
-    QueryPerformanceCounter(&procEnd);
-    if (g_iconSettleQpcFrequency.QuadPart > 0) {
-        const double totalMs = static_cast<double>(procEnd.QuadPart - procStart.QuadPart) *
-            1000.0 / static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        const double itemTotalMs = static_cast<double>(itemTotalTicks) * 1000.0 /
-            static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        const double itemMaxMs = static_cast<double>(itemMaxTicks) * 1000.0 /
-            static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        const double itemAvgMs = frame.empty() ? 0.0 : itemTotalMs / frame.size();
-
-
     }
     if (restoreSnap) {
         DefSubclassProc(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -1803,7 +1948,6 @@ LRESULT CALLBACK IconSettleSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
     }
     return 0;
 }
-
 
 void FinishIconSettle() {
     if (!g_iconSettleActive.load()) return;
@@ -1832,38 +1976,27 @@ void FinishIconSettle() {
     ReleaseSRWLockExclusive(&g_iconSettleFrameLock);
 }
 
-void BeginDropAnimation() {
-    HWND listView = g_listView.load();
-    if (!listView || !IsWindow(listView)) return;
+bool IsDesktopFolderDropTargetAtCursor(HWND listView) {
+    if (!listView || !IsWindow(listView)) return false;
 
     POINT cursor = {};
-    GetCursorPos(&cursor);
-    POINT clientCursor = cursor;
-    if (!ScreenToClient(listView, &clientCursor)) return;
+    if (!GetCursorPos(&cursor)) return false;
+    HWND dropWindow = WindowFromPoint(cursor);
+    HWND defView = g_defView.load();
+    const bool overDesktop = dropWindow == listView || IsChild(listView, dropWindow) ||
+        (defView && (dropWindow == defView || IsChild(defView, dropWindow)));
+    if (!overDesktop) return false;
 
-    LVHITTESTINFO hit = {};
-    hit.pt = clientCursor;
-    const int hitIndex = static_cast<int>(SendMessageW(
-        listView, LVM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)));
-    if (hitIndex < 0) return;
+    for (const RECT& folderBounds : g_folderDropRects) {
+        if (PtInRect(&folderBounds, cursor)) return true;
+    }
+    return false;
+}
 
-    RECT iconRect = {};
-    iconRect.left = LVIR_ICON;
-    if (!SendMessageW(listView, LVM_GETITEMRECT, hitIndex,
-                      reinterpret_cast<LPARAM>(&iconRect))) return;
-    POINT targetCenter = {
-        (iconRect.left + iconRect.right) / 2,
-        (iconRect.top + iconRect.bottom) / 2
-    };
-    if (!ClientToScreen(listView, &targetCenter)) return;
-
-
-    const int targetCellX = static_cast<int>(std::lround(
-        static_cast<float>(targetCenter.x - g_baseCenter.x) / g_pitchX));
-    const int targetCellY = static_cast<int>(std::lround(
-        static_cast<float>(targetCenter.y - g_baseCenter.y) / g_pitchY));
-    if (!ContainsCell(g_folderCells, targetCellX, targetCellY)) return;
-
+void BeginDropAnimation(bool droppedOnFolderTarget) {
+    if (!droppedOnFolderTarget) return;
+    HWND listView = g_listView.load();
+    if (!listView || !IsWindow(listView)) return;
 
     const int currentItemCount = static_cast<int>(
         SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0));
@@ -1877,13 +2010,16 @@ void BeginDropAnimation() {
 }
 
 
-void BeginIconSettle() {
+
+void BeginIconSettle(bool droppedOnFolderTarget) {
     HWND listView = g_listView.load();
     if (!listView || !IsWindow(listView)) return;
     g_iconSettleSubclassInstalled.store(
         SetWindowSubclass(listView, IconSettleSubclassProc,
                           kIconSettleSubclassId, 0) != FALSE);
     FinishIconSettle();
+    if (droppedOnFolderTarget) return;
+    if (!g_iconSettlingEnabled.load()) return;
     if (GetWindowLongPtrW(listView, GWL_STYLE) & LVS_AUTOARRANGE) return;
     if (g_draggedItemIndices.size() != g_draggedIconOffsets.size()) return;
 
@@ -1894,19 +2030,6 @@ void BeginIconSettle() {
     const bool droppedOnDesktop = dropWindow == listView || IsChild(listView, dropWindow) ||
         (defView && (dropWindow == defView || IsChild(defView, dropWindow)));
     if (!droppedOnDesktop) return;
-
-    POINT clientCursor = cursor;
-    if (ScreenToClient(listView, &clientCursor)) {
-        LVHITTESTINFO hit = {};
-        hit.pt = clientCursor;
-        const int hitIndex = static_cast<int>(SendMessageW(
-            listView, LVM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit)));
-        if (hitIndex >= 0 && ContainsCell(g_folderCells,
-                static_cast<int>(std::lround(static_cast<float>(cursor.x - g_baseCenter.x) / g_pitchX)),
-                static_cast<int>(std::lround(static_cast<float>(cursor.y - g_baseCenter.y) / g_pitchY)))) {
-            return;
-        }
-    }
 
 
     if (static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0)) != g_dragItemCount) return;
@@ -1983,33 +2106,6 @@ void BeginIconSettle() {
     g_iconSettleStart = GetTickCount64();
     QueryPerformanceFrequency(&g_iconSettleQpcFrequency);
     QueryPerformanceCounter(&g_iconSettleStartQpc);
-    g_iconSettleLastFrameQpc = g_iconSettleStartQpc;
-    g_iconSettleLastProducerQpc = g_iconSettleStartQpc;
-    g_iconSettleLastPaintQpc = {};
-    g_iconSettlePaintCount = 0;
-    g_iconSettlePaintTotalTicks = 0;
-    g_iconSettlePaintMaxTicks = 0;
-    g_iconSettlePaintMaxGapTicks = 0;
-    g_iconSettlePaintGapCount = 0;
-    g_iconSettlePaintSlowCount = 0;
-    g_iconSettleWakeCount = 0;
-    g_iconSettleWakeTotalTicks = 0;
-    g_iconSettleWakeMaxTicks = 0;
-    g_iconSettleWaitTotalTicks = 0;
-    g_iconSettleWaitMaxTicks = 0;
-    g_iconSettleArmTotalTicks = 0;
-    g_iconSettleArmMaxTicks = 0;
-    g_iconSettleTimerWaitCount = 0;
-    g_iconSettleLastLoopQpc = {};
-    g_iconSettleLastWaitReturnQpc = {};
-    g_iconSettleFrameMessagesSincePaint = 0;
-    g_iconSettlePaintTrackingUntilQpc.QuadPart =
-        g_iconSettleStartQpc.QuadPart +
-        g_iconSettleQpcFrequency.QuadPart * 3 / 2;
-    g_iconSettleMeasuredFrames = 0;
-    g_iconSettleLateFrames = 0;
-    g_iconSettleTotalFrameTicks = 0;
-    g_iconSettleMaxFrameTicks = 0;
     g_iconSettleActive = true;
 
 
@@ -2020,29 +2116,8 @@ void BeginIconSettle() {
 void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
     if (!g_iconSettleActive.load()) return;
 
-    LARGE_INTEGER updateStartQpc = {};
-    QueryPerformanceCounter(&updateStartQpc);
-    const LONGLONG producerGapTicks = updateStartQpc.QuadPart -
-        g_iconSettleLastProducerQpc.QuadPart;
-    g_iconSettleLastProducerQpc = updateStartQpc;
-
     LARGE_INTEGER currentQpc = {};
     QueryPerformanceCounter(&currentQpc);
-    if (g_iconSettleQpcFrequency.QuadPart > 0) {
-        const LONGLONG frameTicks =
-            currentQpc.QuadPart - g_iconSettleLastFrameQpc.QuadPart;
-        if (g_iconSettleMeasuredFrames > 0 && frameTicks > 0) {
-            g_iconSettleTotalFrameTicks += frameTicks;
-            g_iconSettleMaxFrameTicks =
-                std::max(g_iconSettleMaxFrameTicks, frameTicks);
-            if (frameTicks * 1000 >
-                g_iconSettleQpcFrequency.QuadPart * 20) {
-                ++g_iconSettleLateFrames;
-            }
-        }
-        g_iconSettleLastFrameQpc = currentQpc;
-        ++g_iconSettleMeasuredFrames;
-    }
     const double elapsedMs = g_iconSettleQpcFrequency.QuadPart > 0
         ? static_cast<double>(currentQpc.QuadPart - g_iconSettleStartQpc.QuadPart) *
               1000.0 / static_cast<double>(g_iconSettleQpcFrequency.QuadPart)
@@ -2054,7 +2129,7 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
 
     AcquireSRWLockExclusive(&g_iconSettleLock);
     const float t = forceComplete ? 1.0f : std::clamp(
-        static_cast<float>(elapsedMs / kIconSettleMs), 0.0f, 1.0f);
+        static_cast<float>(elapsedMs / static_cast<float>(GetIconSettleDurationMs())), 0.0f, 1.0f);
     const float inv = 1.0f - t;
     const float eased = 1.0f - inv * inv * inv;
     done = t >= 1.0f;
@@ -2074,13 +2149,9 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
         g_iconSettleRestoreSnap = false;
         g_iconSettles.clear();
         g_iconSettleActive = false;
-
-
     }
     ReleaseSRWLockExclusive(&g_iconSettleLock);
 
-
-    const size_t frameItemCount = frame.size();
     HWND listView = g_listView.load();
     if (!listView || !IsWindow(listView)) return;
 
@@ -2093,17 +2164,6 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
             PostMessageW(listView, LVM_SETEXTENDEDLISTVIEWSTYLE,
                          LVS_EX_SNAPTOGRID, LVS_EX_SNAPTOGRID);
         }
-        LARGE_INTEGER updateEndQpc = {};
-        QueryPerformanceCounter(&updateEndQpc);
-        if (g_iconSettleQpcFrequency.QuadPart > 0) {
-            const double producerGapMs = static_cast<double>(producerGapTicks) * 1000.0 /
-                static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-            const double updateCostMs = static_cast<double>(updateEndQpc.QuadPart -
-                updateStartQpc.QuadPart) * 1000.0 /
-                static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-
-
-        }
         return;
     }
 
@@ -2113,7 +2173,6 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
     g_pendingIconSettleRestoreSnap = done && restoreSnap;
     if (!g_iconSettleFrameMessagePending) {
         g_iconSettleFrameMessagePending = true;
-        QueryPerformanceCounter(&g_pendingIconSettlePostQpc);
         postFrameMessage = true;
     }
     ReleaseSRWLockExclusive(&g_iconSettleFrameLock);
@@ -2121,22 +2180,9 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
     if (postFrameMessage && !PostMessageW(listView, kIconSettleFrameMessage, 0, 0)) {
         AcquireSRWLockExclusive(&g_iconSettleFrameLock);
         g_pendingIconSettleFrame.clear();
-        g_pendingIconSettlePostQpc = {};
         g_pendingIconSettleRestoreSnap = false;
         g_iconSettleFrameMessagePending = false;
         ReleaseSRWLockExclusive(&g_iconSettleFrameLock);
-    }
-
-    LARGE_INTEGER updateEndQpc = {};
-    QueryPerformanceCounter(&updateEndQpc);
-    if (g_iconSettleQpcFrequency.QuadPart > 0) {
-        const double producerGapMs = static_cast<double>(producerGapTicks) * 1000.0 /
-            static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        const double updateCostMs = static_cast<double>(updateEndQpc.QuadPart -
-            updateStartQpc.QuadPart) * 1000.0 /
-            static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-
-
     }
 }
 
@@ -2436,8 +2482,8 @@ LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
         if (result) {
             SHDRAGIMAGE* dragImage = reinterpret_cast<SHDRAGIMAGE*>(lParam);
-            const float tiltX = g_tiltX.load();
-            const float tiltY = g_tiltY.load();
+            const float tiltX = g_iconTiltEnabled.load() ? g_tiltX.load() : 0.0f;
+            const float tiltY = g_iconTiltEnabled.load() ? g_tiltY.load() : 0.0f;
 
             TransformShellDragBitmap(dragImage, tiltX, tiltY);
         }
@@ -2451,9 +2497,11 @@ void FinishDrag(HRESULT result) {
     if (!g_dragActive.load()) return;
     if (result == DRAGDROP_S_DROP) {
         if (!g_dropFinished.exchange(true)) {
-            BeginDropAnimation();
-            BeginIconSettle();
             HWND listView = g_listView.load();
+            const bool droppedOnFolderTarget =
+                IsDesktopFolderDropTargetAtCursor(listView);
+            BeginDropAnimation(droppedOnFolderTarget);
+            BeginIconSettle(droppedOnFolderTarget);
             if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
                 WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
             }
@@ -2518,24 +2566,20 @@ HANDLE CreateIconSettleTimer() {
 
 
 void WaitForRenderFrame(HANDLE timer, const LARGE_INTEGER& frameStartQpc,
-                        const LARGE_INTEGER& qpcFrequency, bool trackSettle) {
+                        const LARGE_INTEGER& qpcFrequency) {
     if (qpcFrequency.QuadPart <= 0) {
         Sleep(kFrameIntervalMs);
         return;
     }
 
-    LARGE_INTEGER waitStart = {};
-    LARGE_INTEGER waitEnd = {};
-    LARGE_INTEGER armStart = {};
-    LARGE_INTEGER armEnd = {};
-    QueryPerformanceCounter(&waitStart);
-
     LARGE_INTEGER nowQpc = {};
     QueryPerformanceCounter(&nowQpc);
+    const LONGLONG frameInterval100ns = g_iconSettleActive.load()
+        ? GetIconSettleFrameInterval100ns() : kIconSettleFrameInterval100ns;
     const LONGLONG frameTicks = qpcFrequency.QuadPart *
-        kIconSettleFrameInterval100ns / 10000000;
-    const LONGLONG elapsedTicks = nowQpc.QuadPart - frameStartQpc.QuadPart;
-    const LONGLONG remainingTicks = frameTicks - elapsedTicks;
+        frameInterval100ns / 10000000;
+    const LONGLONG remainingTicks = frameTicks -
+        (nowQpc.QuadPart - frameStartQpc.QuadPart);
     if (remainingTicks <= 0) return;
 
     const LONGLONG remaining100ns =
@@ -2545,9 +2589,7 @@ void WaitForRenderFrame(HANDLE timer, const LARGE_INTEGER& frameStartQpc,
     if (timer) {
         LARGE_INTEGER dueTime = {};
         dueTime.QuadPart = -std::max<LONGLONG>(1, remaining100ns);
-        QueryPerformanceCounter(&armStart);
         timerArmed = SetWaitableTimer(timer, &dueTime, 0, nullptr, nullptr, FALSE) != FALSE;
-        QueryPerformanceCounter(&armEnd);
         if (timerArmed) WaitForSingleObject(timer, INFINITE);
     }
     if (!timerArmed) {
@@ -2555,88 +2597,26 @@ void WaitForRenderFrame(HANDLE timer, const LARGE_INTEGER& frameStartQpc,
             std::max<LONGLONG>(1, (remaining100ns + 9999) / 10000));
         Sleep(sleepMs);
     }
-    QueryPerformanceCounter(&waitEnd);
-
-    if (trackSettle && g_iconSettleQpcFrequency.QuadPart > 0) {
-        const LONGLONG armTicks = timerArmed ? armEnd.QuadPart - armStart.QuadPart : 0;
-        const LONGLONG waitTicks = waitEnd.QuadPart -
-            (timerArmed ? armEnd.QuadPart : waitStart.QuadPart);
-        const LONGLONG expectedTicks = qpcFrequency.QuadPart * remaining100ns / 10000000;
-        const LONGLONG lateTicks = std::max<LONGLONG>(0, waitTicks - expectedTicks);
-        ++g_iconSettleTimerWaitCount;
-        g_iconSettleArmTotalTicks += armTicks;
-        g_iconSettleArmMaxTicks = std::max(g_iconSettleArmMaxTicks, armTicks);
-        g_iconSettleWaitTotalTicks += waitTicks;
-        g_iconSettleWaitMaxTicks = std::max(g_iconSettleWaitMaxTicks, waitTicks);
-        ++g_iconSettleWakeCount;
-        g_iconSettleWakeTotalTicks += lateTicks;
-        g_iconSettleWakeMaxTicks = std::max(g_iconSettleWakeMaxTicks, lateTicks);
-    }
 }
 
 DWORD WINAPI RenderThread(LPVOID) {
     InitializeRenderer();
     HANDLE iconSettleTimer = CreateIconSettleTimer();
-    if (!iconSettleTimer) {
-
-    }
     ULONGLONG lastDiscovery = 0;
-    LARGE_INTEGER previousLoopQpc = {};
     LARGE_INTEGER renderQpcFrequency = {};
     QueryPerformanceFrequency(&renderQpcFrequency);
 
-    enum StageIndex { ST_UPDATE, ST_DISCOVER, ST_DRAG, ST_DROP, ST_GRID, ST_WAIT, ST_HIDE, ST_OTHER, ST_COUNT };
-    double stageAccountedThisLoop = 0.0;
-    struct StageMetric { double totalMs = 0.0; double maxMs = 0.0; unsigned count = 0; };
-    StageMetric stageMetrics[ST_COUNT] = {};
-    auto recordStage = [&](StageIndex stage, const LARGE_INTEGER& start, const LARGE_INTEGER& end,
-                           bool enabled) {
-        if (!enabled || renderQpcFrequency.QuadPart <= 0) return;
-        const double ms = static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 /
-                          static_cast<double>(renderQpcFrequency.QuadPart);
-        StageMetric& metric = stageMetrics[stage];
-        metric.totalMs += ms;
-        metric.maxMs = std::max(metric.maxMs, ms);
-        ++metric.count;
-        stageAccountedThisLoop += ms;
-    };
-    auto emitStageMetrics = [&]() {
-
-
-        for (StageMetric& metric : stageMetrics) metric = {};
-    };
-
     while (g_running.load()) {
-        const bool trackSettleStages = g_iconSettleActive.load();
-        stageAccountedThisLoop = 0.0;
         LARGE_INTEGER loopQpc = {};
         QueryPerformanceCounter(&loopQpc);
-        if (g_iconSettleActive.load() && previousLoopQpc.QuadPart > 0 &&
-            g_iconSettleQpcFrequency.QuadPart > 0) {
-            const double loopGapMs = static_cast<double>(loopQpc.QuadPart -
-                previousLoopQpc.QuadPart) * 1000.0 /
-                static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-            if (loopGapMs > 20.0) {
-
-            }
-        }
-        previousLoopQpc = loopQpc;
         const ULONGLONG now = GetTickCount64();
-        LARGE_INTEGER stageStart = {}, stageEnd = {};
-        QueryPerformanceCounter(&stageStart);
         UpdateIconSettle(now);
-        QueryPerformanceCounter(&stageEnd);
-        recordStage(ST_UPDATE, stageStart, stageEnd, trackSettleStages);
         if (now - lastDiscovery >= 1000) {
-            QueryPerformanceCounter(&stageStart);
             RediscoverDesktop();
-            QueryPerformanceCounter(&stageEnd);
-            recordStage(ST_DISCOVER, stageStart, stageEnd, trackSettleStages);
             lastDiscovery = now;
         }
 
         if (g_dragActive.load()) {
-            QueryPerformanceCounter(&stageStart);
             const int button = g_dragButton.load();
             if (!g_dropFinished.load() && (GetAsyncKeyState(button) & 0x8000)) {
                 g_releaseTick = 0;
@@ -2650,78 +2630,33 @@ DWORD WINAPI RenderThread(LPVOID) {
                 }
             }
 
-            QueryPerformanceCounter(&stageEnd);
-            recordStage(ST_DRAG, stageStart, stageEnd, trackSettleStages);
             if (g_dragActive.load()) {
-                if (g_dropAnimationActive.load()) {
-                    QueryPerformanceCounter(&stageStart);
+                if (g_desktopGridEnabled.load() && g_dropAnimationActive.load()) {
                     const bool dropRendered = RenderDropAnimation(now);
-                    QueryPerformanceCounter(&stageEnd);
-                    recordStage(ST_DROP, stageStart, stageEnd, trackSettleStages);
                     if (!dropRendered && !g_dropAnimationActive.load()) {
-                        QueryPerformanceCounter(&stageStart);
                         RenderGrid();
-                        QueryPerformanceCounter(&stageEnd);
-                        recordStage(ST_GRID, stageStart, stageEnd, trackSettleStages);
                     }
-                } else {
-                    QueryPerformanceCounter(&stageStart);
+                } else if (g_desktopGridEnabled.load()) {
                     RenderGrid();
-                    QueryPerformanceCounter(&stageEnd);
-                    recordStage(ST_GRID, stageStart, stageEnd, trackSettleStages);
+                } else {
+                    HideOverlay();
                 }
-                QueryPerformanceCounter(&stageStart);
-                WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency,
-                                   g_iconSettleActive.load());
-                QueryPerformanceCounter(&stageEnd);
-                recordStage(ST_WAIT, stageStart, stageEnd, trackSettleStages);
-                if (trackSettleStages) {
-                    LARGE_INTEGER loopEndQpc = {};
-                    QueryPerformanceCounter(&loopEndQpc);
-                    const double loopMs = static_cast<double>(loopEndQpc.QuadPart - loopQpc.QuadPart) * 1000.0 /
-                        static_cast<double>(renderQpcFrequency.QuadPart);
-                    const double otherMs = std::max(0.0, loopMs - stageAccountedThisLoop);
-                    StageMetric& other = stageMetrics[ST_OTHER];
-                    other.totalMs += otherMs;
-                    other.maxMs = std::max(other.maxMs, otherMs);
-                    ++other.count;
-                }
-                if (trackSettleStages && !g_iconSettleActive.load()) emitStageMetrics();
+                WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency);
                 continue;
             }
         }
 
-        QueryPerformanceCounter(&stageStart);
         HideOverlay();
-        QueryPerformanceCounter(&stageEnd);
-        recordStage(ST_HIDE, stageStart, stageEnd, trackSettleStages);
         if (g_iconSettleActive.load()) {
-            QueryPerformanceCounter(&stageStart);
-            WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency, true);
-            QueryPerformanceCounter(&stageEnd);
-            recordStage(ST_WAIT, stageStart, stageEnd, trackSettleStages);
+            WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency);
         } else {
-            QueryPerformanceCounter(&stageStart);
             Sleep(20);
-            QueryPerformanceCounter(&stageEnd);
-            recordStage(ST_WAIT, stageStart, stageEnd, trackSettleStages);
         }
-        if (trackSettleStages) {
-            LARGE_INTEGER loopEndQpc = {};
-            QueryPerformanceCounter(&loopEndQpc);
-            const double loopMs = static_cast<double>(loopEndQpc.QuadPart - loopQpc.QuadPart) * 1000.0 /
-                static_cast<double>(renderQpcFrequency.QuadPart);
-            const double otherMs = std::max(0.0, loopMs - stageAccountedThisLoop);
-            StageMetric& other = stageMetrics[ST_OTHER];
-            other.totalMs += otherMs;
-            other.maxMs = std::max(other.maxMs, otherMs);
-            ++other.count;
-        }
-        if (trackSettleStages && !g_iconSettleActive.load()) emitStageMetrics();
     }
 
+
     if (g_iconSettleActive.load()) {
-        UpdateIconSettle(g_iconSettleStart + kIconSettleMs, true);
+        UpdateIconSettle(g_iconSettleStart + static_cast<ULONGLONG>(GetIconSettleDurationMs()), true);
     }
     if (iconSettleTimer) {
         CloseHandle(iconSettleTimer);
@@ -2747,6 +2682,7 @@ DWORD WINAPI RenderThread(LPVOID) {
 }
 
 BOOL Wh_ModInit() {
+    LoadSettings();
     g_running = true;
 
     HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
@@ -2804,6 +2740,8 @@ void Wh_ModUninit() {
 
     g_draggedIconOffsets.clear();
     g_folderCells.clear();
+    g_folderDropRects.clear();
+    g_recycleBinCells.clear();
     g_occupiedCells.clear();
     g_targetAnimations.clear();
 
@@ -2812,4 +2750,8 @@ void Wh_ModUninit() {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(defView, DefViewSubclassProc);
     }
 
+}
+
+void Wh_ModSettingsChanged() {
+    LoadSettings();
 }
