@@ -53,16 +53,12 @@ jobs:
                   "ERROR: No se encontró // ==/WindhawkModReadme== (va al final)."
               )
 
-          # Convertir listas Markdown que usan "*" al formato "-".
-          # No afecta los "**textos en negrita**".
           readme = re.sub(
               r"(?m)^(\s*)\*\s+",
               r"\1- ",
               readme
           )
 
-          # Mantener el Markdown exactamente como está en README.MD.
-          # No añadir "*" al inicio de cada línea.
           windhawk_readme = readme.rstrip()
 
           start = mod.index(start_marker)
@@ -101,6 +97,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add Task_Switcher.wh.cpp
+          git add Overhaulded_Desktop_Grid.wh.cpp
           git commit -m "docs: sync Windhawk README"
           git push
