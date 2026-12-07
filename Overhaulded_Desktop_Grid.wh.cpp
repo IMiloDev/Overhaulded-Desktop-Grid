@@ -46,7 +46,7 @@ namespace {
 
 constexpr UINT_PTR kSubclassId = 0x4F444747;
 constexpr int kFrameIntervalMs = 16;
-constexpr LONGLONG kIconSettleFrameInterval100ns = 166667; // 60 Hz
+constexpr LONGLONG kIconSettleFrameInterval100ns = 166667;
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
@@ -58,22 +58,22 @@ constexpr float kBorderScale = 1.35f;
 constexpr float kGridVerticalOffsetCells = 0.08f;
 constexpr float kTargetHysteresisPixels = 5.0f;
 
-// Drag-image tilt physics (see TiltPhysics).
-constexpr float kTiltMaxDegrees = 10.0f;       // hard ceiling of the effect
-constexpr float kTiltVelocityRefPxPerSec = 1600.0f; // speed that gives ~76% of max tilt
-constexpr float kTiltVelocityTauSec = 0.04f;   // cursor velocity low-pass
-constexpr float kTiltStiffness = 170.0f;       // spring k  (omega ~ 13 rad/s)
-constexpr float kTiltDamping = 24.0f;          // damping c (zeta ~ 0.92, no ringing)
-constexpr float kTiltIdentityDegrees = 0.05f; // below this the bitmap is left untouched
 
-// Pick-up / drop animations of the grid.
-constexpr float kAppearMs = 200.0f;        // fade/scale-in of one cell on pick-up
-constexpr float kAppearStaggerMs = 40.0f;  // extra delay per cell of distance from the icon
-constexpr float kSettleMs = 300.0f;        // drop: target cell presses into place, grid fades
-constexpr float kIconSettleMs = 260.0f;    // drop: real icons glide into their cell
-constexpr float kWhiteboardFadeMs = 300.0f; // whiteboard fades after a successful drop
+constexpr float kTiltMaxDegrees = 10.0f;
+constexpr float kTiltVelocityRefPxPerSec = 1600.0f;
+constexpr float kTiltVelocityTauSec = 0.04f;
+constexpr float kTiltStiffness = 170.0f;
+constexpr float kTiltDamping = 24.0f;
+constexpr float kTiltIdentityDegrees = 0.05f;
+
+
+constexpr float kAppearMs = 200.0f;
+constexpr float kAppearStaggerMs = 40.0f;
+constexpr float kSettleMs = 300.0f;
+constexpr float kIconSettleMs = 260.0f;
+constexpr float kWhiteboardFadeMs = 300.0f;
 constexpr float kFolderDropAnimationMs = 560.0f;
-constexpr ULONGLONG kReleaseHoldMs = 820;  // overlay lifetime after release (> all drop animations)
+constexpr ULONGLONG kReleaseHoldMs = 820;
 
 struct Dib {
     HBITMAP bitmap = nullptr;
@@ -560,39 +560,37 @@ void RecoverRenderer() {
 POINT g_iconOffset = {};
 POINT g_baseCenter = {};
 std::vector<POINT> g_draggedIconOffsets;
-std::vector<int> g_draggedItemIndices; // listview index of each entry above
-int g_dragItemCount = 0;               // listview item count when the drag began
+std::vector<int> g_draggedItemIndices;
+int g_dragItemCount = 0;
 
-// The cell each dragged icon was highlighted for in the last frame before release.
-// The icon is finally placed exactly there, so what you see is what you get.
+
 struct DropTarget {
     POINT cell = {};
-    bool free = false; // empty, non-folder cell: safe to place the icon on it
+    bool free = false;
 };
 SRWLOCK g_dropTargetLock = SRWLOCK_INIT;
 std::vector<DropTarget> g_dropTargets;
 std::vector<POINT> g_folderCells;
 std::vector<POINT> g_occupiedCells;
 
-// Extent of one desktop item (icon + label) relative to its icon centre, captured in
-// BeginDrag. This is the rectangle Explorer requires to fit the work area.
+
 RECT g_itemBoundsOffset = {-48, -48, 48, 48};
 POINT g_lastCursor = {};
 LONGLONG g_lastCursorQpc = 0;
-// Written by the render thread, read by the DI_GETDRAGIMAGE handler on the shell
-// thread. Degrees: g_tiltX follows vertical motion, g_tiltY horizontal motion.
+
+
 std::atomic<float> g_tiltX{0.0f};
 std::atomic<float> g_tiltY{0.0f};
-// Bumped on every BeginDrag so the drag-bitmap cache never outlives its drag.
+
 std::atomic<unsigned> g_dragGeneration{0};
 UINT g_dragImageMessage = 0;
 std::atomic<bool> g_dragImageListViewSubclassed{false};
 
 LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                                        LPARAM lParam, DWORD_PTR refData);
-ULONGLONG g_dragStartTick = 0;         // BeginDrag time, drives the pick-up animation
-POINT g_releaseCursor = {};            // cursor at release, so the drop cell stays put
-std::atomic<bool> g_dropFinished{false}; // DoDragDrop returned with a real drop
+ULONGLONG g_dragStartTick = 0;
+POINT g_releaseCursor = {};
+std::atomic<bool> g_dropFinished{false};
 std::vector<uint32_t> g_dropImagePixels;
 int g_dropImageWidth = 0;
 int g_dropImageHeight = 0;
@@ -669,35 +667,32 @@ float SmoothStep(float value) {
     return value * value * (3.0f - 2.0f * value);
 }
 
-// Light-object response to cursor motion: the cursor velocity is low-pass
-// filtered and mapped (tanh, so it saturates) to a target angle; the angle then
-// follows that target through a critically-damped spring. That gives a small lag,
-// a gradual return to neutral and no oscillation.
+
 struct TiltPhysics {
-    float velX = 0.0f, velY = 0.0f;     // smoothed cursor velocity, px/s
-    float angleX = 0.0f, angleY = 0.0f; // degrees
-    float spinX = 0.0f, spinY = 0.0f;   // deg/s
+    float velX = 0.0f, velY = 0.0f;
+    float angleX = 0.0f, angleY = 0.0f;
+    float spinX = 0.0f, spinY = 0.0f;
 
     void Reset() { *this = TiltPhysics(); }
 
     static void Integrate(float& angle, float& spin, float target, float h) {
         const float accel = kTiltStiffness * (target - angle) - kTiltDamping * spin;
-        spin += accel * h;   // semi-implicit Euler: stable at these frequencies
+        spin += accel * h;
         angle += spin * h;
     }
 
-    // dx/dy: cursor displacement in pixels over dt seconds.
+
     void Step(float dx, float dy, float dt) {
         if (dt <= 0.0f) return;
         const float blend = 1.0f - std::exp(-dt / kTiltVelocityTauSec);
         velX += (dx / dt - velX) * blend;
         velY += (dy / dt - velY) * blend;
 
-        // Moving right leans right (negative shear), moving down -> positive tiltX.
+
         const float targetY = -kTiltMaxDegrees * std::tanh(velX / kTiltVelocityRefPxPerSec);
         const float targetX =  kTiltMaxDegrees * std::tanh(velY / kTiltVelocityRefPxPerSec);
 
-        const float stepDt = std::min(dt, 0.05f); // a stalled frame must not blow up the spring
+        const float stepDt = std::min(dt, 0.05f);
         const int steps = std::max(1, static_cast<int>(std::ceil(stepDt / 0.008f)));
         const float h = stepDt / steps;
         for (int i = 0; i < steps; ++i) {
@@ -705,7 +700,7 @@ struct TiltPhysics {
             Integrate(angleY, spinY, targetY, h);
         }
 
-        // Settle exactly at rest instead of drifting forever.
+
         if (std::fabs(velX) < 1.0f) velX = 0.0f;
         if (std::fabs(velY) < 1.0f) velY = 0.0f;
         if (std::fabs(targetX) < 0.02f && std::fabs(angleX) < 0.02f && std::fabs(spinX) < 0.2f)
@@ -715,7 +710,7 @@ struct TiltPhysics {
     }
 };
 
-TiltPhysics g_tilt; // render thread only
+TiltPhysics g_tilt;
 
 void ResetTilt(POINT cursor) {
     LARGE_INTEGER now = {};
@@ -737,7 +732,7 @@ void UpdateTilt(POINT cursor) {
     }
     const float dt = static_cast<float>(now.QuadPart - g_lastCursorQpc) /
                      static_cast<float>(freq.QuadPart);
-    if (dt < 0.0005f) return; // too soon for a meaningful velocity sample
+    if (dt < 0.0005f) return;
     g_tilt.Step(static_cast<float>(cursor.x - g_lastCursor.x),
                 static_cast<float>(cursor.y - g_lastCursor.y), dt);
     g_lastCursor = cursor;
@@ -746,7 +741,7 @@ void UpdateTilt(POINT cursor) {
     g_tiltY.store(g_tilt.angleY);
 }
 
-// Shared desktop work areas used by the whiteboard, drag grid and drop settling.
+
 struct WhiteboardAreaData {
     std::vector<RECT> taskbarRects;
     std::vector<RECT> workAreas;
@@ -893,10 +888,7 @@ bool SameWorkAreas(const std::vector<RECT>& first, const std::vector<RECT>& seco
     return true;
 }
 
-// True when an item whose icon centre is (x, y) fits inside one work area, i.e.
-// the same rule Explorer applies to icon placement. `extent` holds the item bounds
-// relative to the icon centre. A few pixels of slack absorb rounding. With no work
-// areas known, nothing is hidden.
+
 bool CellFitsWorkArea(const std::vector<RECT>& workAreas, float x, float y,
                       const RECT& extent, float tolerance) {
     if (workAreas.empty()) return true;
@@ -969,7 +961,7 @@ void RenderWhiteboard() {
     const float pitchY = static_cast<float>(std::max(16, g_pitchY));
     const float crossHalfSize = std::clamp(
         std::min(pitchX, pitchY) * 0.055f, 3.0f, 5.0f);
-    const float edgeInset = 3.0f; // keep the 2 px stroke fully inside the work area
+    const float edgeInset = 3.0f;
 
     g_d2dTarget->BeginDraw();
     g_d2dTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
@@ -1142,7 +1134,7 @@ void RenderGrid() {
         return;
     }
 
-    // After release the target cells stay where the icon was dropped.
+
     const ULONGLONG releasedAt = g_releaseTick.load();
     const ULONGLONG now = GetTickCount64();
     POINT cursor = {};
@@ -1224,9 +1216,7 @@ void RenderGrid() {
         }
     }
 
-    // Publish what is highlighted so the drop can land on exactly this cell. After
-    // release the last published cells are kept (and drawn), so a cursor that drifts
-    // across a cell boundary a frame later cannot change the answer.
+
     {
         AcquireSRWLockExclusive(&g_dropTargetLock);
         if (!g_releaseTick.load() && !g_dropFinished.load()) {
@@ -1314,8 +1304,6 @@ void RenderGrid() {
         ? std::clamp(static_cast<float>(now - releasedAt) / kSettleMs, 0.0f, 1.0f)
         : 0.0f;
 
-    // A cell is shown only if an icon placed there would fit the work area.
-    // Independent of the animated square size, so visibility never flickers.
 
     uint64_t sceneHash = 1469598103934665603ull;
     sceneHash = MixSceneHash(sceneHash, g_baseCenter.x);
@@ -1375,13 +1363,12 @@ void RenderGrid() {
             const float screenX = static_cast<float>(g_baseCenter.x + cellX * g_pitchX);
             const float screenY = static_cast<float>(g_baseCenter.y + cellY * g_pitchY);
 
-            // Never draw cells that fall under the taskbar or past a screen edge.
-            // (the grid is drawn gridShiftY below the icon-centre lattice)
+
             if (!CellFitsWorkArea(workAreas, screenX, screenY - gridShiftY,
                                   g_itemBoundsOffset, fitTolerance)) continue;
 
             float proximity = 0.0f;
-            float nearestCells = 1000.0f; // distance to the closest dragged icon, in cells
+            float nearestCells = 1000.0f;
             int targetIndex = -1;
 
             for (size_t i = 0; i < targetCells.size(); ++i) {
@@ -1421,9 +1408,7 @@ void RenderGrid() {
                 cellBorder = border * 1.35f;
             }
 
-            // Special cells keep their full strength only when the icon is close
-            // (or they are the drop target); farther away they fade with proximity
-            // like the normal cells instead of popping in at maximum opacity.
+
             if (isFolder) {
                 fillAlpha = isDropCell ? 50.0f : 4.0f + 46.0f * proximity;
                 borderAlpha = isDropCell ? 200.0f : 6.0f + 194.0f * proximity;
@@ -1434,12 +1419,12 @@ void RenderGrid() {
                 cellBorder = std::max(cellBorder, border * 1.75f);
             }
 
-            // Pick-up: cells fade/scale in as a ripple spreading from the icon.
+
             float presence = SmoothStep(
                 (sinceGrab - kAppearStaggerMs * nearestCells) / kAppearMs);
             if (settle > 0.0f) {
                 if (isDropCell) {
-                    // Drop: the target cell presses down onto the icon, flashes, then fades.
+
                     const float press = SmoothStep(std::min(1.0f, settle / 0.5f));
                     squareSize += (cellSize * 0.86f - squareSize) * press;
                     fillAlpha += 35.0f * std::sin(3.14159265f * std::min(1.0f, settle / 0.5f));
@@ -1666,11 +1651,7 @@ void CacheFolderCells(HWND listView, int draggedIndex) {
     std::sort(g_folderCells.begin(), g_folderCells.end(), CellPointLess);
 }
 
-// ---- Drop animation of the real desktop icons ---------------------------------
-// Explorer puts a dropped icon at its final spot instantly. Right after the drop we
-// move each icon back to where the drag image was released and then slide it to its
-// real position with LVM_SETITEMPOSITION, so the native icon (label, selection and
-// all) glides into place. No ghost icon, nothing is drawn by us.
+
 struct IconSettle {
     int index = 0;
     POINT start = {};
@@ -1813,9 +1794,8 @@ LRESULT CALLBACK IconSettleSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
         const double itemMaxMs = static_cast<double>(itemMaxTicks) * 1000.0 /
             static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
         const double itemAvgMs = frame.empty() ? 0.0 : itemTotalMs / frame.size();
-        Wh_Log(L"Icon settle Explorer: items=%llu, queue-delay=%.3f ms, handler=%.3f ms, item-total=%.3f ms, item-avg=%.3f ms, item-max=%.3f ms",
-            static_cast<unsigned long long>(frame.size()), queueDelayMs, totalMs,
-            itemTotalMs, itemAvgMs, itemMaxMs);
+
+
     }
     if (restoreSnap) {
         DefSubclassProc(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -1824,7 +1804,7 @@ LRESULT CALLBACK IconSettleSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
     return 0;
 }
 
-// Snaps every animated icon to its final position and restores the grid-snap style.
+
 void FinishIconSettle() {
     if (!g_iconSettleActive.load()) return;
     std::vector<IconSettle> settles;
@@ -1877,15 +1857,14 @@ void BeginDropAnimation() {
     };
     if (!ClientToScreen(listView, &targetCenter)) return;
 
-    // Use the folder cells cached at drag start to identify folder drops.
+
     const int targetCellX = static_cast<int>(std::lround(
         static_cast<float>(targetCenter.x - g_baseCenter.x) / g_pitchX));
     const int targetCellY = static_cast<int>(std::lround(
         static_cast<float>(targetCenter.y - g_baseCenter.y) / g_pitchY));
     if (!ContainsCell(g_folderCells, targetCellX, targetCellY)) return;
 
-    // Suppress painting only. Never move the ListView item: Explorer's desktop
-    // auto-arrange would otherwise relocate it and push neighboring icons around.
+
     const int currentItemCount = static_cast<int>(
         SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0));
     if (currentItemCount == g_dragItemCount && !g_draggedItemIndices.empty()) {
@@ -1897,7 +1876,7 @@ void BeginDropAnimation() {
     }
 }
 
-// Called on the shell thread right after the drop returned, before anything repaints.
+
 void BeginIconSettle() {
     HWND listView = g_listView.load();
     if (!listView || !IsWindow(listView)) return;
@@ -1905,7 +1884,7 @@ void BeginIconSettle() {
         SetWindowSubclass(listView, IconSettleSubclassProc,
                           kIconSettleSubclassId, 0) != FALSE);
     FinishIconSettle();
-    if (GetWindowLongPtrW(listView, GWL_STYLE) & LVS_AUTOARRANGE) return; // layout is not ours
+    if (GetWindowLongPtrW(listView, GWL_STYLE) & LVS_AUTOARRANGE) return;
     if (g_draggedItemIndices.size() != g_draggedIconOffsets.size()) return;
 
     POINT cursor = {};
@@ -1929,8 +1908,7 @@ void BeginIconSettle() {
         }
     }
 
-    // A folder/app drop can update the desktop list asynchronously. Recheck the
-    // item count only after confirming that the pointer is over the desktop view.
+
     if (static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0)) != g_dragItemCount) return;
 
     std::vector<DropTarget> targets;
@@ -1958,11 +1936,11 @@ void BeginIconSettle() {
                              (iconRect.top + iconRect.bottom) / 2};
         ClientToScreen(listView, &finalCenter);
 
-        // Where this icon was on screen (under the drag image) at the moment of release.
+
         const POINT startCenter = {anchor.x + g_draggedIconOffsets[i].x,
                                    anchor.y + g_draggedIconOffsets[i].y};
-        // In whiteboard mode, keep Explorer's exact drop position. In grid mode, use
-        // the highlighted cell when it is free and fits the screen.
+
+
         POINT destination = finalPos;
         if (!g_alignToGridEnabled.load() && haveTargets && targets[i].free) {
             const POINT desired = {
@@ -1988,7 +1966,7 @@ void BeginIconSettle() {
     }
     if (settles.empty()) return;
 
-    // Grid snapping would round every intermediate position; suspend it meanwhile.
+
     const LRESULT exStyle = SendMessageW(listView, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0);
     const bool hadSnap = (exStyle & LVS_EX_SNAPTOGRID) != 0;
     if (hadSnap) {
@@ -2033,13 +2011,12 @@ void BeginIconSettle() {
     g_iconSettleTotalFrameTicks = 0;
     g_iconSettleMaxFrameTicks = 0;
     g_iconSettleActive = true;
-    Wh_Log(L"Icon settle state: ACTIVE, items=%llu, timer-interval=16.667 ms",
-        static_cast<unsigned long long>(g_iconSettles.size()));
+
+
     ReleaseSRWLockExclusive(&g_iconSettleLock);
 }
 
-// Render thread, paced by a high-resolution waitable timer during icon settling.
-// Coalesces pending frames into one shell-thread message.
+
 void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
     if (!g_iconSettleActive.load()) return;
 
@@ -2079,7 +2056,7 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
     const float t = forceComplete ? 1.0f : std::clamp(
         static_cast<float>(elapsedMs / kIconSettleMs), 0.0f, 1.0f);
     const float inv = 1.0f - t;
-    const float eased = 1.0f - inv * inv * inv; // ease-out cubic: fast start, soft landing
+    const float eased = 1.0f - inv * inv * inv;
     done = t >= 1.0f;
     frame.reserve(g_iconSettles.size());
     for (const IconSettle& item : g_iconSettles) {
@@ -2097,42 +2074,11 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
         g_iconSettleRestoreSnap = false;
         g_iconSettles.clear();
         g_iconSettleActive = false;
-        Wh_Log(L"Icon settle state: INACTIVE, elapsed=%.2f ms, frames=%llu",
-            elapsedMs, static_cast<unsigned long long>(g_iconSettleMeasuredFrames));
+
+
     }
     ReleaseSRWLockExclusive(&g_iconSettleLock);
 
-    if (done && g_iconSettleMeasuredFrames > 1 &&
-        g_iconSettleQpcFrequency.QuadPart > 0) {
-        const double averageFrameMs =
-            static_cast<double>(g_iconSettleTotalFrameTicks) * 1000.0 /
-            (static_cast<double>(g_iconSettleQpcFrequency.QuadPart) *
-             static_cast<double>(g_iconSettleMeasuredFrames - 1));
-        const double maxFrameMs =
-            static_cast<double>(g_iconSettleMaxFrameTicks) * 1000.0 /
-            static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        Wh_Log(L"Icon settle timing: %llu frames, avg %.2f ms, max %.2f ms, >20 ms: %llu",
-            static_cast<unsigned long long>(g_iconSettleMeasuredFrames),
-            averageFrameMs, maxFrameMs,
-            static_cast<unsigned long long>(g_iconSettleLateFrames));
-        const double qpcMs = 1000.0 / static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        const double paintAvg = g_iconSettlePaintCount
-            ? g_iconSettlePaintTotalTicks * qpcMs / g_iconSettlePaintCount : 0.0;
-        Wh_Log(L"Icon settle paint summary: count=%llu, avg=%.3f ms, max=%.3f ms, max-gap=%.3f ms, >8ms=%llu",
-            static_cast<unsigned long long>(g_iconSettlePaintCount), paintAvg,
-            g_iconSettlePaintMaxTicks * qpcMs, g_iconSettlePaintMaxGapTicks * qpcMs,
-            static_cast<unsigned long long>(g_iconSettlePaintSlowCount));
-        const double wakeAvg = g_iconSettleWakeCount
-            ? g_iconSettleWakeTotalTicks * qpcMs / g_iconSettleWakeCount : 0.0;
-        const double waitAvg = g_iconSettleTimerWaitCount
-            ? g_iconSettleWaitTotalTicks * qpcMs / g_iconSettleTimerWaitCount : 0.0;
-        const double armAvg = g_iconSettleTimerWaitCount
-            ? g_iconSettleArmTotalTicks * qpcMs / g_iconSettleTimerWaitCount : 0.0;
-        Wh_Log(L"Icon settle scheduler summary: waits=%llu, arm-avg=%.3f ms, wait-avg=%.3f ms, wait-max=%.3f ms, wake-late-avg=%.3f ms, wake-late-max=%.3f ms",
-            static_cast<unsigned long long>(g_iconSettleTimerWaitCount), armAvg,
-            waitAvg, g_iconSettleWaitMaxTicks * qpcMs, wakeAvg,
-            g_iconSettleWakeMaxTicks * qpcMs);
-    }
 
     const size_t frameItemCount = frame.size();
     HWND listView = g_listView.load();
@@ -2155,9 +2101,8 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
             const double updateCostMs = static_cast<double>(updateEndQpc.QuadPart -
                 updateStartQpc.QuadPart) * 1000.0 /
                 static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-            Wh_Log(L"Icon settle producer: gap=%.3f ms, update-cost=%.3f ms, items=%llu, post=0, subclass=0",
-                producerGapMs, updateCostMs,
-                static_cast<unsigned long long>(frame.size()));
+
+
         }
         return;
     }
@@ -2190,15 +2135,14 @@ void UpdateIconSettle(ULONGLONG now, bool forceComplete = false) {
         const double updateCostMs = static_cast<double>(updateEndQpc.QuadPart -
             updateStartQpc.QuadPart) * 1000.0 /
             static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
-        Wh_Log(L"Icon settle producer: gap=%.3f ms, update-cost=%.3f ms, items=%llu, post=%d",
-            producerGapMs, updateCostMs,
-            static_cast<unsigned long long>(frameItemCount), postFrameMessage ? 1 : 0);
+
+
     }
 }
 
 void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
     if (!listView || !notification || notification->iItem < 0) return;
-    FinishIconSettle(); // never start a drag with icons still mid-animation
+    FinishIconSettle();
     const DWORD extendedStyle = static_cast<DWORD>(SendMessageW(
         listView, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0));
     g_alignToGridEnabled = (extendedStyle & LVS_EX_SNAPTOGRID) == 0;
@@ -2323,7 +2267,7 @@ LRESULT CALLBACK DefViewSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
 
 inline uint32_t SampleBilinear(const uint32_t* pixels, int width, int height,
                               float sx, float sy) {
-    // (sx, sy) are in pixel-edge coordinates; pixel i is centred at i + 0.5.
+
     const float fx = sx - 0.5f, fy = sy - 0.5f;
     const float flx = std::floor(fx), fly = std::floor(fy);
     const int x0 = static_cast<int>(flx), y0 = static_cast<int>(fly);
@@ -2340,7 +2284,7 @@ inline uint32_t SampleBilinear(const uint32_t* pixels, int width, int height,
     const uint32_t w00 = (256 - wx) * (256 - wy), w10 = wx * (256 - wy);
     const uint32_t w01 = (256 - wx) * wy, w11 = wx * wy;
 
-    // Shell drag bitmaps are premultiplied, so per-channel blending is correct.
+
     uint32_t out = 0;
     for (int shift = 0; shift < 32; shift += 8) {
         const uint32_t c = (((p00 >> shift) & 0xFF) * w00 + ((p10 >> shift) & 0xFF) * w10 +
@@ -2351,7 +2295,7 @@ inline uint32_t SampleBilinear(const uint32_t* pixels, int width, int height,
     return out;
 }
 
-// Pure pixel transform: always reads the untouched `source`, writes `output`.
+
 bool RenderTiltedPixels(const uint32_t* source, uint32_t* output, int width, int height,
                         float tiltX, float tiltY) {
     const float radiansX = std::clamp(tiltX, -14.0f, 14.0f) * 0.01745329252f;
@@ -2361,8 +2305,7 @@ bool RenderTiltedPixels(const uint32_t* source, uint32_t* output, int width, int
     float scaleY = std::cos(radiansX);
     float scaleX = std::cos(radiansY);
 
-    // Shrink just enough that the sheared image still fits its bitmap; otherwise
-    // the corners get cut off and the clipping edge pops as the tilt changes.
+
     const float halfWidth = width * 0.5f;
     const float halfHeight = height * 0.5f;
     const float extentX = std::fabs(scaleX) * halfWidth + std::fabs(shearX) * halfHeight;
@@ -2387,13 +2330,10 @@ bool RenderTiltedPixels(const uint32_t* source, uint32_t* output, int width, int
     return true;
 }
 
-// The pristine drag image of the current drag. DI_GETDRAGIMAGE can be answered many
-// times per drag (and a shell bitmap may be reused), so every request is rendered
-// from this copy and never from whatever pixels the bitmap holds right now.
-// Only touched from the shell thread that handles DI_GETDRAGIMAGE.
+
 struct DragBitmapCache {
     bool valid = false;
-    bool dirty = false;       // the live bitmap currently holds a tilted frame
+    bool dirty = false;
     unsigned generation = 0;
     int width = 0, height = 0;
     std::vector<uint32_t> original;
@@ -2426,7 +2366,7 @@ bool TransformShellDragBitmap(SHDRAGIMAGE* dragImage, float tiltX, float tiltY) 
 
     if (!cache.valid || cache.generation != generation ||
         cache.width != width || cache.height != height) {
-        // First request of this drag: the bitmap is still untouched, capture it.
+
         cache.valid = false;
         cache.original.assign(static_cast<size_t>(width) * height, 0u);
         screen = GetDC(nullptr);
@@ -2464,7 +2404,7 @@ bool TransformShellDragBitmap(SHDRAGIMAGE* dragImage, float tiltX, float tiltY) 
         g_dropImageOffset = dragImage->ptOffset;
     }
 
-    // Nothing to do while resting, unless an earlier frame left a tilt in the bitmap.
+
     if (identity && !cache.dirty) {
         if (screen) ReleaseDC(nullptr, screen);
         return true;
@@ -2506,15 +2446,13 @@ LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-// A real drop is handled before the desktop refreshes; a cancelled drag is torn down immediately.
-// The drop effect is NOT checked: moving icons inside the desktop is handled by the
-// view itself, which typically reports DROPEFFECT_NONE even though the drop worked.
+
 void FinishDrag(HRESULT result) {
     if (!g_dragActive.load()) return;
     if (result == DRAGDROP_S_DROP) {
         if (!g_dropFinished.exchange(true)) {
             BeginDropAnimation();
-            BeginIconSettle(); // both hooks may report it
+            BeginIconSettle();
             HWND listView = g_listView.load();
             if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
                 WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
@@ -2578,9 +2516,7 @@ HANDLE CreateIconSettleTimer() {
     return timer;
 }
 
-// Wait only for the remainder of the current 60 Hz frame. The deadline is
-// measured from the start of the render loop, so rendering time is not added
-// on top of the frame interval.
+
 void WaitForRenderFrame(HANDLE timer, const LARGE_INTEGER& frameStartQpc,
                         const LARGE_INTEGER& qpcFrequency, bool trackSettle) {
     if (qpcFrequency.QuadPart <= 0) {
@@ -2642,14 +2578,37 @@ DWORD WINAPI RenderThread(LPVOID) {
     InitializeRenderer();
     HANDLE iconSettleTimer = CreateIconSettleTimer();
     if (!iconSettleTimer) {
-        Wh_Log(L"Icon settle: high-resolution waitable timer unavailable; using Sleep fallback");
+
     }
     ULONGLONG lastDiscovery = 0;
     LARGE_INTEGER previousLoopQpc = {};
     LARGE_INTEGER renderQpcFrequency = {};
     QueryPerformanceFrequency(&renderQpcFrequency);
 
+    enum StageIndex { ST_UPDATE, ST_DISCOVER, ST_DRAG, ST_DROP, ST_GRID, ST_WAIT, ST_HIDE, ST_OTHER, ST_COUNT };
+    double stageAccountedThisLoop = 0.0;
+    struct StageMetric { double totalMs = 0.0; double maxMs = 0.0; unsigned count = 0; };
+    StageMetric stageMetrics[ST_COUNT] = {};
+    auto recordStage = [&](StageIndex stage, const LARGE_INTEGER& start, const LARGE_INTEGER& end,
+                           bool enabled) {
+        if (!enabled || renderQpcFrequency.QuadPart <= 0) return;
+        const double ms = static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 /
+                          static_cast<double>(renderQpcFrequency.QuadPart);
+        StageMetric& metric = stageMetrics[stage];
+        metric.totalMs += ms;
+        metric.maxMs = std::max(metric.maxMs, ms);
+        ++metric.count;
+        stageAccountedThisLoop += ms;
+    };
+    auto emitStageMetrics = [&]() {
+
+
+        for (StageMetric& metric : stageMetrics) metric = {};
+    };
+
     while (g_running.load()) {
+        const bool trackSettleStages = g_iconSettleActive.load();
+        stageAccountedThisLoop = 0.0;
         LARGE_INTEGER loopQpc = {};
         QueryPerformanceCounter(&loopQpc);
         if (g_iconSettleActive.load() && previousLoopQpc.QuadPart > 0 &&
@@ -2658,47 +2617,107 @@ DWORD WINAPI RenderThread(LPVOID) {
                 previousLoopQpc.QuadPart) * 1000.0 /
                 static_cast<double>(g_iconSettleQpcFrequency.QuadPart);
             if (loopGapMs > 20.0) {
-                Wh_Log(L"Icon settle loop late: gap=%.3f ms", loopGapMs);
+
             }
         }
         previousLoopQpc = loopQpc;
         const ULONGLONG now = GetTickCount64();
+        LARGE_INTEGER stageStart = {}, stageEnd = {};
+        QueryPerformanceCounter(&stageStart);
         UpdateIconSettle(now);
+        QueryPerformanceCounter(&stageEnd);
+        recordStage(ST_UPDATE, stageStart, stageEnd, trackSettleStages);
         if (now - lastDiscovery >= 1000) {
+            QueryPerformanceCounter(&stageStart);
             RediscoverDesktop();
+            QueryPerformanceCounter(&stageEnd);
+            recordStage(ST_DISCOVER, stageStart, stageEnd, trackSettleStages);
             lastDiscovery = now;
         }
 
         if (g_dragActive.load()) {
+            QueryPerformanceCounter(&stageStart);
             const int button = g_dragButton.load();
             if (!g_dropFinished.load() && (GetAsyncKeyState(button) & 0x8000)) {
                 g_releaseTick = 0;
             } else {
                 ULONGLONG released = g_releaseTick.load();
                 if (!released) {
-                    GetCursorPos(&g_releaseCursor); // freeze before publishing the tick
+                    GetCursorPos(&g_releaseCursor);
                     g_releaseTick = now;
                 } else if (now - released >= kReleaseHoldMs) {
                     StopDrag();
                 }
             }
 
+            QueryPerformanceCounter(&stageEnd);
+            recordStage(ST_DRAG, stageStart, stageEnd, trackSettleStages);
             if (g_dragActive.load()) {
-                if (!g_dropAnimationActive.load() || !RenderDropAnimation(now)) {
-                    if (!g_dropAnimationActive.load()) RenderGrid();
+                if (g_dropAnimationActive.load()) {
+                    QueryPerformanceCounter(&stageStart);
+                    const bool dropRendered = RenderDropAnimation(now);
+                    QueryPerformanceCounter(&stageEnd);
+                    recordStage(ST_DROP, stageStart, stageEnd, trackSettleStages);
+                    if (!dropRendered && !g_dropAnimationActive.load()) {
+                        QueryPerformanceCounter(&stageStart);
+                        RenderGrid();
+                        QueryPerformanceCounter(&stageEnd);
+                        recordStage(ST_GRID, stageStart, stageEnd, trackSettleStages);
+                    }
+                } else {
+                    QueryPerformanceCounter(&stageStart);
+                    RenderGrid();
+                    QueryPerformanceCounter(&stageEnd);
+                    recordStage(ST_GRID, stageStart, stageEnd, trackSettleStages);
                 }
+                QueryPerformanceCounter(&stageStart);
                 WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency,
                                    g_iconSettleActive.load());
+                QueryPerformanceCounter(&stageEnd);
+                recordStage(ST_WAIT, stageStart, stageEnd, trackSettleStages);
+                if (trackSettleStages) {
+                    LARGE_INTEGER loopEndQpc = {};
+                    QueryPerformanceCounter(&loopEndQpc);
+                    const double loopMs = static_cast<double>(loopEndQpc.QuadPart - loopQpc.QuadPart) * 1000.0 /
+                        static_cast<double>(renderQpcFrequency.QuadPart);
+                    const double otherMs = std::max(0.0, loopMs - stageAccountedThisLoop);
+                    StageMetric& other = stageMetrics[ST_OTHER];
+                    other.totalMs += otherMs;
+                    other.maxMs = std::max(other.maxMs, otherMs);
+                    ++other.count;
+                }
+                if (trackSettleStages && !g_iconSettleActive.load()) emitStageMetrics();
                 continue;
             }
         }
 
+        QueryPerformanceCounter(&stageStart);
         HideOverlay();
+        QueryPerformanceCounter(&stageEnd);
+        recordStage(ST_HIDE, stageStart, stageEnd, trackSettleStages);
         if (g_iconSettleActive.load()) {
+            QueryPerformanceCounter(&stageStart);
             WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency, true);
+            QueryPerformanceCounter(&stageEnd);
+            recordStage(ST_WAIT, stageStart, stageEnd, trackSettleStages);
         } else {
+            QueryPerformanceCounter(&stageStart);
             Sleep(20);
+            QueryPerformanceCounter(&stageEnd);
+            recordStage(ST_WAIT, stageStart, stageEnd, trackSettleStages);
         }
+        if (trackSettleStages) {
+            LARGE_INTEGER loopEndQpc = {};
+            QueryPerformanceCounter(&loopEndQpc);
+            const double loopMs = static_cast<double>(loopEndQpc.QuadPart - loopQpc.QuadPart) * 1000.0 /
+                static_cast<double>(renderQpcFrequency.QuadPart);
+            const double otherMs = std::max(0.0, loopMs - stageAccountedThisLoop);
+            StageMetric& other = stageMetrics[ST_OTHER];
+            other.totalMs += otherMs;
+            other.maxMs = std::max(other.maxMs, otherMs);
+            ++other.count;
+        }
+        if (trackSettleStages && !g_iconSettleActive.load()) emitStageMetrics();
     }
 
     if (g_iconSettleActive.load()) {
@@ -2725,7 +2744,7 @@ DWORD WINAPI RenderThread(LPVOID) {
     return 0;
 }
 
-} // namespace
+}
 
 BOOL Wh_ModInit() {
     g_running = true;
