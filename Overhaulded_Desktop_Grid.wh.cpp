@@ -14,9 +14,10 @@
 # Modern Desktop Environment Manage
 
 A visual enhancement for the Windows desktop, bringing a more dynamic and polished experience to desktop icon management.
- 
 
-![Modern Desktop Environment Manage](assets/thumbnail.png)
+Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
+
+![Modern Desktop Environment Manage](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/thumbnail.png)
 
 **Designed to make the Windows desktop feel more responsive, organized, and alive.**
 
@@ -55,11 +56,11 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ## Preview
 
-![Desktop Grid preview](assets/Icon_Drag.webp)
+![Desktop Grid preview](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Icon_Drag.webp)
 
 **Icon Dragging**
 
-![Color Scheme preview](assets/Colorsheme.png)
+![Color Scheme preview](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Colorsheme.png)
 
 **Color Scheme**
 
@@ -73,7 +74,7 @@ Subtle visual details that give the desktop a more refined appearance.
 
 See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid/blob/main/LICENSE) file for the complete license text.
 
-![TheFirstLastLarp](assets/Anothershit.gif)
+![TheFirstLastLarp](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Anothershit.gif)
 */
 // ==/WindhawkModReadme==
 // ==WindhawkModSettings==
