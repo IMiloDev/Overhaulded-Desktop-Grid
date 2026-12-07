@@ -46,7 +46,7 @@ Subtle visual details that give the desktop a more refined appearance.
 
 **Icon Dragging**
 
-![Color Scheme preview](assets/Colorsheme-small.png)
+![Color Scheme preview](assets/Colorsheme.png)
 
 **Color Scheme**
 
