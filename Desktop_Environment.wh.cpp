@@ -1,9 +1,9 @@
 // ==WindhawkMod==
-// @id              overhaulded-desktop-grid
-// @name            Overhaulded Desktop Grid
-// @description     Full-desktop invisible grid with proximity-based drop-cell illumination
+// @id              Modern Desktop Environment Manage
+// @name            Modern Desktop Environment Manage
+// @description     Full-desktop invisible grid with proximity-based drop-cell illumination and a modern taskbar
 // @version         1.0.0
-// @author          Overhaulded
+// @author          IMiloDev
 // @include         explorer.exe
 // @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -lshell32
 // ==/WindhawkMod==
