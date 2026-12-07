@@ -5,7 +5,7 @@ A visual enhancement for the Windows desktop, bringing a more dynamic and polish
 Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
 
 <p align="center">
-  <img src="assets/thumbnail..webp" alt="Modern Desktop Environment Manage" width="900">
+  <img src="assets/thumbnail.png" alt="Modern Desktop Environment Manage" width="900">
 </p>
 
 <p align="center">
