@@ -15,10 +15,15 @@
 
 A visual enhancement for the Windows desktop, bringing a more dynamic and polished experience to desktop icon management.
 
+Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
 
-![Modern Desktop Environment Manage](assets/thumbnail.png)
+<p align="center">
+  <img src="assets/thumbnail.png" alt="Modern Desktop Environment Manage" width="900">
+</p>
 
-**Designed to make the Windows desktop feel more responsive, organized, and alive.**
+<p align="center">
+  <strong>Designed to make the Windows desktop feel more responsive, organized, and alive.</strong>
+</p>
 
 ---
 
@@ -55,25 +60,33 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ## Preview
 
-![Desktop Grid preview](assets/Icon_Drag.webp)
+<p align="center">
+  <img src="assets/Icon_Drag.webp" alt="Desktop Grid preview" width="850">
+</p>
 
-**Icon Dragging**
+<p align="center">
+  <strong>Icon Dragging</strong>
+</p>
 
-![Color Scheme preview](assets/Colorsheme.png)
+<p align="center">
+  <img src="assets/Colorsheme.png" alt="Color Scheme preview" width="120">
+</p>
 
-**Color Scheme**
-
-- 🟥 **Red:** Recycle Bin
-- 🟨 **Yellow:** Cell occupied by a folder
-- 🟦 **Blue:** Cell occupied by another item
+<p align="center">
+  <strong>Color Scheme</strong>
+  <br><br>
+  🟥: Recycle Bin
+  <br>
+  🟨: Cell occupied by a folder
+  <br>
+  🟦: Occupied cell by another stuff.
+</p>
 
 ---
 
 ## License
 
 See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid/blob/main/LICENSE) file for the complete license text.
-
-![TheFirstLastLarp](assets/Anothershit.gif)
 */
 // ==/WindhawkModReadme==
 // ==WindhawkModSettings==
@@ -680,6 +693,33 @@ struct DropTarget {
     bool free = false;
 };
 SRWLOCK g_dropTargetLock = SRWLOCK_INIT;
+SRWLOCK g_dragStateLock = SRWLOCK_INIT;
+SRWLOCK g_dropImageLock = SRWLOCK_INIT;
+
+class SharedSrwLockGuard {
+public:
+    explicit SharedSrwLockGuard(SRWLOCK& lock) : m_lock(lock) {
+        AcquireSRWLockShared(&m_lock);
+    }
+    ~SharedSrwLockGuard() { ReleaseSRWLockShared(&m_lock); }
+    SharedSrwLockGuard(const SharedSrwLockGuard&) = delete;
+    SharedSrwLockGuard& operator=(const SharedSrwLockGuard&) = delete;
+private:
+    SRWLOCK& m_lock;
+};
+
+class ExclusiveSrwLockGuard {
+public:
+    explicit ExclusiveSrwLockGuard(SRWLOCK& lock) : m_lock(lock) {
+        AcquireSRWLockExclusive(&m_lock);
+    }
+    ~ExclusiveSrwLockGuard() { ReleaseSRWLockExclusive(&m_lock); }
+    ExclusiveSrwLockGuard(const ExclusiveSrwLockGuard&) = delete;
+    ExclusiveSrwLockGuard& operator=(const ExclusiveSrwLockGuard&) = delete;
+private:
+    SRWLOCK& m_lock;
+};
+
 std::vector<DropTarget> g_dropTargets;
 std::vector<POINT> g_folderCells;
 std::vector<RECT> g_folderDropRects;
@@ -713,6 +753,7 @@ ULONGLONG g_dropAnimationStart = 0;
 POINT g_dropAnimationStartCenter = {};
 POINT g_dropAnimationTargetCenter = {};
 ID2D1Bitmap* g_dropAnimationBitmap = nullptr;
+unsigned g_dropAnimationBitmapGeneration = UINT_MAX;
 
 struct TargetAnimation {
     int cellX = INT_MIN;
@@ -1183,6 +1224,8 @@ void RenderWhiteboard() {
 
 bool RenderDropAnimation(ULONGLONG now) {
     if (!g_dropAnimationActive.load() || !g_overlay || !IsWindow(g_overlay)) return false;
+    SharedSrwLockGuard imageGuard(g_dropImageLock);
+    if (!g_dropAnimationActive.load()) return false;
     const float t = std::clamp(static_cast<float>(now - g_dropAnimationStart) /
                                kFolderDropAnimationMs, 0.0f, 1.0f);
     const float eased = t * t * (3.0f - 2.0f * t);
@@ -1203,6 +1246,7 @@ bool RenderDropAnimation(ULONGLONG now) {
         if (g_dropAnimationBitmap) {
             g_dropAnimationBitmap->Release();
             g_dropAnimationBitmap = nullptr;
+            g_dropAnimationBitmapGeneration = UINT_MAX;
         }
         return false;
     }
@@ -1220,6 +1264,13 @@ bool RenderDropAnimation(ULONGLONG now) {
         if (FAILED(g_d2dDcTarget->BindDC(g_surface.dc, &surfaceRect))) return false;
     }
 
+    const unsigned bitmapGeneration = g_dragGeneration.load();
+    if (g_dropAnimationBitmap &&
+        g_dropAnimationBitmapGeneration != bitmapGeneration) {
+        g_dropAnimationBitmap->Release();
+        g_dropAnimationBitmap = nullptr;
+        g_dropAnimationBitmapGeneration = UINT_MAX;
+    }
     if (!g_dropAnimationBitmap) {
         const D2D1_BITMAP_PROPERTIES properties = {
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
@@ -1231,6 +1282,7 @@ bool RenderDropAnimation(ULONGLONG now) {
                 g_dropImagePixels.data(),
                 static_cast<UINT32>(g_dropImageWidth * sizeof(uint32_t)),
                 &properties, &g_dropAnimationBitmap))) return false;
+        g_dropAnimationBitmapGeneration = bitmapGeneration;
     }
 
     g_d2dTarget->BeginDraw();
@@ -1260,12 +1312,22 @@ bool RenderDropAnimation(ULONGLONG now) {
     return true;
 }
 
+void ReleaseInactiveDropAnimationBitmap() {
+    ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
+    if (!g_dropAnimationActive.load() && g_dropAnimationBitmap) {
+        g_dropAnimationBitmap->Release();
+        g_dropAnimationBitmap = nullptr;
+        g_dropAnimationBitmapGeneration = UINT_MAX;
+    }
+}
+
 void RenderGrid() {
     if (!g_desktopGridEnabled.load()) {
         g_hasLastScene = false;
         HideOverlay();
         return;
     }
+    SharedSrwLockGuard dragStateGuard(g_dragStateLock);
     if (!g_overlay || g_draggedIconOffsets.empty()) return;
 
     const unsigned generation = g_dragGeneration.load();
@@ -1686,14 +1748,15 @@ void StopDrag() {
     if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
     }
+    ExclusiveSrwLockGuard dragStateGuard(g_dragStateLock);
     g_dragActive = false;
     g_dropAnimationActive.store(false);
-    if (g_dropAnimationBitmap) {
-        g_dropAnimationBitmap->Release();
-        g_dropAnimationBitmap = nullptr;
+    {
+        ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
+        g_dropImagePixels.clear();
+        g_dropImageWidth = g_dropImageHeight = 0;
+        g_dropImageOffset = {};
     }
-    g_dropImagePixels.clear();
-    g_dropImageWidth = g_dropImageHeight = 0;
     g_alignToGridEnabled = false;
     g_whiteboardDrawn = false;
     g_draggedIconOffsets.clear();
@@ -1980,11 +2043,11 @@ std::vector<IconSettleFrameItem> g_pendingIconSettleFrame;
 bool g_pendingIconSettleRestoreSnap = false;
 bool g_iconSettleFrameMessagePending = false;
 std::atomic<bool> g_iconSettleSubclassInstalled{false};
+std::atomic<HWND> g_iconSettleSubclassWindow{nullptr};
+SRWLOCK g_iconSettleSubclassLock = SRWLOCK_INIT;
 
 LRESULT CALLBACK IconSettleSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
-                                        LPARAM lParam, UINT_PTR uIdSubclass,
-                                        DWORD_PTR refData) {
-    (void)uIdSubclass;
+                                        LPARAM lParam, DWORD_PTR refData) {
     (void)refData;
     if (message != kIconSettleFrameMessage) {
         return DefSubclassProc(hwnd, message, wParam, lParam);
@@ -2009,6 +2072,37 @@ LRESULT CALLBACK IconSettleSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
                         LVS_EX_SNAPTOGRID, LVS_EX_SNAPTOGRID);
     }
     return 0;
+}
+
+void RemoveIconSettleSubclass() {
+    AcquireSRWLockExclusive(&g_iconSettleSubclassLock);
+    HWND hwnd = g_iconSettleSubclassWindow.exchange(nullptr);
+    g_iconSettleSubclassInstalled.store(false);
+    if (hwnd && IsWindow(hwnd)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(
+            hwnd, IconSettleSubclassProc);
+    }
+    ReleaseSRWLockExclusive(&g_iconSettleSubclassLock);
+}
+
+bool InstallIconSettleSubclass(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    AcquireSRWLockExclusive(&g_iconSettleSubclassLock);
+    HWND installedOn = g_iconSettleSubclassWindow.load();
+    if (installedOn && installedOn != hwnd) {
+        g_iconSettleSubclassWindow.store(nullptr);
+        g_iconSettleSubclassInstalled.store(false);
+        if (IsWindow(installedOn)) {
+            WindhawkUtils::RemoveWindowSubclassFromAnyThread(
+                installedOn, IconSettleSubclassProc);
+        }
+    }
+    const bool installed = WindhawkUtils::SetWindowSubclassFromAnyThread(
+        hwnd, IconSettleSubclassProc, kIconSettleSubclassId);
+    g_iconSettleSubclassInstalled.store(installed);
+    g_iconSettleSubclassWindow.store(installed ? hwnd : nullptr);
+    ReleaseSRWLockExclusive(&g_iconSettleSubclassLock);
+    return installed;
 }
 
 void FinishIconSettle() {
@@ -2038,9 +2132,14 @@ void FinishIconSettle() {
     ReleaseSRWLockExclusive(&g_iconSettleFrameLock);
 }
 
-bool IsDesktopFolderDropTargetAtCursor(HWND listView) {
+bool IsDesktopFolderDropTargetAtCursor(HWND listView, RECT* targetBounds = nullptr) {
     if (!listView || !IsWindow(listView)) return false;
 
+    std::vector<RECT> folderRects;
+    {
+        SharedSrwLockGuard dragStateGuard(g_dragStateLock);
+        folderRects = g_folderDropRects;
+    }
     POINT cursor = {};
     if (!GetCursorPos(&cursor)) return false;
     HWND dropWindow = WindowFromPoint(cursor);
@@ -2049,26 +2148,57 @@ bool IsDesktopFolderDropTargetAtCursor(HWND listView) {
         (defView && (dropWindow == defView || IsChild(defView, dropWindow)));
     if (!overDesktop) return false;
 
-    for (const RECT& folderBounds : g_folderDropRects) {
-        if (PtInRect(&folderBounds, cursor)) return true;
+    for (const RECT& folderBounds : folderRects) {
+        if (PtInRect(&folderBounds, cursor)) {
+            if (targetBounds) *targetBounds = folderBounds;
+            return true;
+        }
     }
     return false;
 }
 
-void BeginDropAnimation(bool droppedOnFolderTarget) {
+void BeginDropAnimation(bool droppedOnFolderTarget, const RECT& folderBounds) {
     if (!droppedOnFolderTarget) return;
     HWND listView = g_listView.load();
     if (!listView || !IsWindow(listView)) return;
 
+    std::vector<int> draggedIndices;
+    int dragItemCount = 0;
+    {
+        SharedSrwLockGuard dragStateGuard(g_dragStateLock);
+        draggedIndices = g_draggedItemIndices;
+        dragItemCount = g_dragItemCount;
+    }
+
     const int currentItemCount = static_cast<int>(
         SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0));
-    if (currentItemCount == g_dragItemCount && !g_draggedItemIndices.empty()) {
-        g_suppressedDesktopIndices = g_draggedItemIndices;
+    if (currentItemCount == dragItemCount && !draggedIndices.empty()) {
+        g_suppressedDesktopIndices = draggedIndices;
         g_suppressedItemCount = currentItemCount;
         g_hideDroppedItems.store(true);
         RedrawWindow(listView, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     }
+
+    ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
+    if (g_dropImageWidth <= 0 || g_dropImageHeight <= 0 ||
+        g_dropImagePixels.size() != static_cast<size_t>(g_dropImageWidth) *
+                                    static_cast<size_t>(g_dropImageHeight)) {
+        return;
+    }
+
+    POINT cursor = {};
+    if (!GetCursorPos(&cursor)) return;
+    const POINT imageTopLeft = {cursor.x - g_dropImageOffset.x,
+                                cursor.y - g_dropImageOffset.y};
+    g_dropAnimationStartCenter = {
+        imageTopLeft.x + g_dropImageWidth / 2,
+        imageTopLeft.y + g_dropImageHeight / 2};
+    g_dropAnimationTargetCenter = {
+        (folderBounds.left + folderBounds.right) / 2,
+        (folderBounds.top + folderBounds.bottom) / 2};
+    g_dropAnimationStart = GetTickCount64();
+    g_dropAnimationActive.store(true);
 }
 
 
@@ -2076,14 +2206,29 @@ void BeginDropAnimation(bool droppedOnFolderTarget) {
 void BeginIconSettle(bool droppedOnFolderTarget) {
     HWND listView = g_listView.load();
     if (!listView || !IsWindow(listView)) return;
-    g_iconSettleSubclassInstalled.store(
-        SetWindowSubclass(listView, IconSettleSubclassProc,
-                          kIconSettleSubclassId, 0) != FALSE);
     FinishIconSettle();
     if (droppedOnFolderTarget) return;
     if (!g_iconSettlingEnabled.load()) return;
     if (GetWindowLongPtrW(listView, GWL_STYLE) & LVS_AUTOARRANGE) return;
-    if (g_draggedItemIndices.size() != g_draggedIconOffsets.size()) return;
+
+    std::vector<int> draggedItemIndices;
+    std::vector<POINT> draggedIconOffsets;
+    POINT iconOffset = {};
+    POINT baseCenter = {};
+    int pitchX = 96;
+    int pitchY = 96;
+    int dragItemCount = 0;
+    {
+        SharedSrwLockGuard dragStateGuard(g_dragStateLock);
+        draggedItemIndices = g_draggedItemIndices;
+        draggedIconOffsets = g_draggedIconOffsets;
+        iconOffset = g_iconOffset;
+        baseCenter = g_baseCenter;
+        pitchX = g_pitchX;
+        pitchY = g_pitchY;
+        dragItemCount = g_dragItemCount;
+    }
+    if (draggedItemIndices.size() != draggedIconOffsets.size()) return;
 
     POINT cursor = {};
     GetCursorPos(&cursor);
@@ -2094,22 +2239,22 @@ void BeginIconSettle(bool droppedOnFolderTarget) {
     if (!droppedOnDesktop) return;
 
 
-    if (static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0)) != g_dragItemCount) return;
+    if (static_cast<int>(SendMessageW(listView, LVM_GETITEMCOUNT, 0, 0)) != dragItemCount) return;
 
     std::vector<DropTarget> targets;
     AcquireSRWLockExclusive(&g_dropTargetLock);
     targets = g_dropTargets;
     ReleaseSRWLockExclusive(&g_dropTargetLock);
-    const bool haveTargets = targets.size() == g_draggedItemIndices.size();
-    const int gridShiftY = static_cast<int>(std::lround(g_pitchY * kGridVerticalOffsetCells));
+    const bool haveTargets = targets.size() == draggedItemIndices.size();
+    const int gridShiftY = static_cast<int>(std::lround(pitchY * kGridVerticalOffsetCells));
     std::vector<RECT> workAreas;
     CollectDesktopWorkAreas(workAreas);
 
-    const POINT anchor = {cursor.x + g_iconOffset.x, cursor.y + g_iconOffset.y};
+    const POINT anchor = {cursor.x + iconOffset.x, cursor.y + iconOffset.y};
 
     std::vector<IconSettle> settles;
-    for (size_t i = 0; i < g_draggedItemIndices.size(); ++i) {
-        const int index = g_draggedItemIndices[i];
+    for (size_t i = 0; i < draggedItemIndices.size(); ++i) {
+        const int index = draggedItemIndices[i];
         POINT finalPos = {};
         if (!SendMessageW(listView, LVM_GETITEMPOSITION, index,
                           reinterpret_cast<LPARAM>(&finalPos))) continue;
@@ -2122,15 +2267,15 @@ void BeginIconSettle(bool droppedOnFolderTarget) {
         ClientToScreen(listView, &finalCenter);
 
 
-        const POINT startCenter = {anchor.x + g_draggedIconOffsets[i].x,
-                                   anchor.y + g_draggedIconOffsets[i].y};
+        const POINT startCenter = {anchor.x + draggedIconOffsets[i].x,
+                                   anchor.y + draggedIconOffsets[i].y};
 
 
         POINT destination = finalPos;
         if (!g_alignToGridEnabled.load() && haveTargets && targets[i].free) {
             const POINT desired = {
-                g_baseCenter.x + targets[i].cell.x * g_pitchX,
-                g_baseCenter.y - gridShiftY + targets[i].cell.y * g_pitchY};
+                baseCenter.x + targets[i].cell.x * pitchX,
+                baseCenter.y - gridShiftY + targets[i].cell.y * pitchY};
             if (CellFitsWorkArea(workAreas, static_cast<float>(desired.x),
                                  static_cast<float>(desired.y), g_itemBoundsOffset, 4.0f)) {
                 destination = {finalPos.x + (desired.x - finalCenter.x),
@@ -2151,6 +2296,7 @@ void BeginIconSettle(bool droppedOnFolderTarget) {
     }
     if (settles.empty()) return;
 
+    InstallIconSettleSubclass(listView);
 
     const LRESULT exStyle = SendMessageW(listView, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0);
     const bool hadSnap = (exStyle & LVS_EX_SNAPTOGRID) != 0;
@@ -2262,6 +2408,7 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
     boundsRect.left = LVIR_BOUNDS;
     if (!SendMessageW(listView, LVM_GETITEMRECT, notification->iItem, reinterpret_cast<LPARAM>(&boundsRect))) return;
 
+    ExclusiveSrwLockGuard dragStateGuard(g_dragStateLock);
     {
         const LONG iconCenterX = (iconRect.left + iconRect.right) / 2;
         const LONG iconCenterY = (iconRect.top + iconRect.bottom) / 2;
@@ -2320,8 +2467,12 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
     ResetTilt(cursor);
     g_dragGeneration.fetch_add(1);
     g_dropAnimationActive.store(false);
-    g_dropImagePixels.clear();
-    g_dropImageWidth = g_dropImageHeight = 0;
+    {
+        ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
+        g_dropImagePixels.clear();
+        g_dropImageWidth = g_dropImageHeight = 0;
+        g_dropImageOffset = {};
+    }
 
     g_baseCenter = GetDesktopGridOrigin(listView, anchorCenter);
     g_baseCenter.y += static_cast<LONG>(std::lround(g_pitchY * kGridVerticalOffsetCells));
@@ -2450,6 +2601,7 @@ struct DragBitmapCache {
 
 bool TransformShellDragBitmap(SHDRAGIMAGE* dragImage, float tiltX, float tiltY) {
     if (!dragImage || !dragImage->hbmpDragImage) return false;
+    ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
 
     BITMAP bitmap = {};
     if (!GetObjectW(dragImage->hbmpDragImage, sizeof(bitmap), &bitmap)) return false;
@@ -2560,9 +2712,10 @@ void FinishDrag(HRESULT result) {
     if (result == DRAGDROP_S_DROP) {
         if (!g_dropFinished.exchange(true)) {
             HWND listView = g_listView.load();
+            RECT folderBounds = {};
             const bool droppedOnFolderTarget =
-                IsDesktopFolderDropTargetAtCursor(listView);
-            BeginDropAnimation(droppedOnFolderTarget);
+                IsDesktopFolderDropTargetAtCursor(listView, &folderBounds);
+            BeginDropAnimation(droppedOnFolderTarget, folderBounds);
             BeginIconSettle(droppedOnFolderTarget);
             if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
                 WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
@@ -2609,8 +2762,14 @@ void RediscoverDesktop() {
     if (old && IsWindow(old)) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(old, DefViewSubclassProc);
     }
-    if (g_listView.load() != listView) {
-        g_iconSettleSubclassInstalled.store(false);
+    HWND oldListView = g_listView.load();
+    if (oldListView != listView) {
+        if (g_dragImageListViewSubclassed.exchange(false) && oldListView &&
+            IsWindow(oldListView)) {
+            WindhawkUtils::RemoveWindowSubclassFromAnyThread(
+                oldListView, DragImageSubclassProc);
+        }
+        RemoveIconSettleSubclass();
     }
     g_listView = listView;
     WindhawkUtils::SetWindowSubclassFromAnyThread(defView, DefViewSubclassProc, kSubclassId);
@@ -2672,6 +2831,7 @@ DWORD WINAPI RenderThread(LPVOID) {
         LARGE_INTEGER loopQpc = {};
         QueryPerformanceCounter(&loopQpc);
         const ULONGLONG now = GetTickCount64();
+        ReleaseInactiveDropAnimationBitmap();
         UpdateIconSettle(now);
         if (now - lastDiscovery >= 1000) {
             RediscoverDesktop();
@@ -2725,6 +2885,16 @@ DWORD WINAPI RenderThread(LPVOID) {
         iconSettleTimer = nullptr;
     }
     HideOverlay();
+    {
+        ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
+        if (g_dropAnimationBitmap) {
+            g_dropAnimationBitmap->Release();
+            g_dropAnimationBitmap = nullptr;
+            g_dropAnimationBitmapGeneration = UINT_MAX;
+        }
+        g_dropImagePixels.clear();
+        g_dropImageWidth = g_dropImageHeight = 0;
+    }
     ReleaseGpuResources();
     DestroyOverlay();
     if (g_d2dFactory) {
@@ -2800,12 +2970,22 @@ void Wh_ModUninit() {
         g_worker = nullptr;
     }
 
-    g_draggedIconOffsets.clear();
-    g_folderCells.clear();
-    g_folderDropRects.clear();
-    g_recycleBinCells.clear();
-    g_occupiedCells.clear();
-    g_targetAnimations.clear();
+    HWND listView = g_listView.load();
+    if (g_dragImageListViewSubclassed.exchange(false) && listView &&
+        IsWindow(listView)) {
+        WindhawkUtils::RemoveWindowSubclassFromAnyThread(
+            listView, DragImageSubclassProc);
+    }
+    RemoveIconSettleSubclass();
+    {
+        ExclusiveSrwLockGuard dragStateGuard(g_dragStateLock);
+        g_draggedIconOffsets.clear();
+        g_folderCells.clear();
+        g_folderDropRects.clear();
+        g_recycleBinCells.clear();
+        g_occupiedCells.clear();
+        g_targetAnimations.clear();
+    }
 
     HWND defView = g_defView.exchange(nullptr);
     if (defView && IsWindow(defView)) {
