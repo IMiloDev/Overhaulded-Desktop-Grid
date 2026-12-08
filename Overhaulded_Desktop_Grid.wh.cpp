@@ -11,13 +11,13 @@
 // ==/WindhawkMod==
 // ==WindhawkModReadme==
 /*
-# Overhaulded Desktop Grid
+# Modern Desktop Environment Manage
 
 A visual enhancement for the Windows desktop, bringing a more dynamic and polished experience to desktop icon management.
 
-Overhaulded Desktop Grid introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
+Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
 
-![Overhaulded Desktop Grid](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/thumbnail.png)
+![Modern Desktop Environment Manage](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/thumbnail.png)
 
 **Designed to make the Windows desktop feel more responsive, organized, and alive.**
 
