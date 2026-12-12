@@ -4,6 +4,8 @@ A visual enhancement for the Windows desktop, bringing a more dynamic and polish
 
 Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
 
+You can also [See the original Repo There](https://github.com/IMiloDev/Overhaulded-Desktop-Grid)
+
 ![Modern Desktop Environment Manage](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/thumbnail.png)
 
 **Designed to make the Windows desktop feel more responsive, organized, and alive.**
