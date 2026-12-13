@@ -2,7 +2,7 @@
 // @id              overhaulded-desktop-grid
 // @name            Overhaulded Desktop Grid
 // @description     Shows a proximity-based drop grid while dragging desktop icons, with icon settling and tilt animations.
-// @version         1.0.0
+// @version         1.0.1
 // @author          IMiloDev
 // @github          https://github.com/IMiloDev
 // @homepage        https://github.com/IMiloDev/Overhaulded-Desktop-Grid
@@ -16,8 +16,6 @@
 A visual enhancement for the Windows desktop, bringing a more dynamic and polished experience to desktop icon management.
 
 Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
-
-You can also can [see the original repo here.](https://github.com/IMiloDev/Overhaulded-Desktop-Grid)
 
 ![Modern Desktop Environment Manage](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/thumbnail.png)
 
@@ -74,7 +72,7 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ## License
 
-See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid?tab=MIT-1-ov-file) file for the complete license text.
+See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid/blob/main/LICENSE) file for the complete license text.
 
 ![TheFirstLastLarp](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Anothershit.gif)
 */
@@ -101,6 +99,10 @@ See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid?tab=MIT-1
   - IconTilt: true
     $name: Icon Tilt
     $description: Apply subtle directional tilt to the native drag image.
+- Animations:
+  - EnableCancelAnimation: true
+    $name: Cancel Animation
+    $description: Fade the dragged icon and desktop grid when a drag operation is cancelled.
 - IconSettling:
   - EnableIconSettling: true
     $name: Enable Icon Settling
@@ -804,6 +806,10 @@ int g_dropImageWidth = 0;
 int g_dropImageHeight = 0;
 POINT g_dropImageOffset = {};
 std::atomic<bool> g_dropAnimationActive{false};
+std::atomic<bool> g_cancelAnimationEnabled{true};
+std::atomic<bool> g_cancelAnimationActive{false};
+ULONGLONG g_cancelAnimationStart = 0;
+constexpr ULONGLONG kCancelAnimationMs = 180;
 ULONGLONG g_dropAnimationStart = 0;
 POINT g_dropAnimationStartCenter = {};
 POINT g_dropAnimationTargetCenter = {};
@@ -838,6 +844,7 @@ void LoadSettings() {
     g_folderHighlightEnabled.store(Wh_GetIntSetting(L"DesktopGrid.FolderHighlight") != 0);
     g_occupiedCellHighlightEnabled.store(Wh_GetIntSetting(L"DesktopGrid.OccupiedCellHighlight") != 0);
     g_iconTiltEnabled.store(Wh_GetIntSetting(L"DragAndDrop.IconTilt") != 0);
+    g_cancelAnimationEnabled.store(Wh_GetIntSetting(L"Animations.EnableCancelAnimation") != 0);
     g_iconSettlingEnabled.store(Wh_GetIntSetting(L"IconSettling.EnableIconSettling") != 0);
     g_iconSettleDurationMs.store(std::clamp(
         Wh_GetIntSetting(L"IconSettling.IconSettleDuration"), 100, 1000));
@@ -1362,7 +1369,8 @@ bool RenderDropAnimation(ULONGLONG now) {
 
 void ReleaseInactiveDropAnimationBitmap() {
     ExclusiveSrwLockGuard imageGuard(g_dropImageLock);
-    if (!g_dropAnimationActive.load() && g_dropAnimationBitmap) {
+    if (!g_dropAnimationActive.load() && !g_cancelAnimationActive.load() &&
+        g_dropAnimationBitmap) {
         g_dropAnimationBitmap->Release();
         g_dropAnimationBitmap = nullptr;
         g_dropAnimationBitmapGeneration = UINT_MAX;
@@ -1392,6 +1400,14 @@ void RenderGrid() {
 
     const ULONGLONG releasedAt = g_releaseTick.load();
     const ULONGLONG now = GetTickCount64();
+    const bool cancelAnimation = g_cancelAnimationActive.load();
+    const float cancelProgress = cancelAnimation
+        ? std::clamp(static_cast<float>(now - g_cancelAnimationStart) /
+                     static_cast<float>(kCancelAnimationMs), 0.0f, 1.0f)
+        : 0.0f;
+    const float cancelPresence = cancelAnimation
+        ? 1.0f - SmoothStep(cancelProgress)
+        : 1.0f;
     POINT cursor = {};
     if (releasedAt) {
         cursor = g_releaseCursor;
@@ -1606,6 +1622,9 @@ void RenderGrid() {
 
     bool timedAnimationActive = sinceGrab <
         kAppearMs + kAppearStaggerMs * (kVisibleRadiusCells + 0.5f);
+    if (cancelAnimation && cancelProgress < 1.0f) {
+        timedAnimationActive = true;
+    }
     if (releasedAt && now - releasedAt < static_cast<ULONGLONG>(kSettleMs)) {
         timedAnimationActive = true;
     }
@@ -1699,7 +1718,7 @@ void RenderGrid() {
 
             float presence = SmoothStep(
                 (sinceGrab - kAppearStaggerMs * nearestCells) / kAppearMs);
-            if (settle > 0.0f) {
+            if (settle > 0.0f && !cancelAnimation) {
                 if (isDropCell) {
 
                     const float press = SmoothStep(std::min(1.0f, settle / 0.5f));
@@ -1710,6 +1729,7 @@ void RenderGrid() {
                     presence *= 1.0f - SmoothStep(settle);
                 }
             }
+            presence *= cancelPresence;
             if (presence <= 0.01f) continue;
             squareSize *= 0.88f + 0.12f * presence;
             const float configuredOpacity = g_gridOpacity.load() / 100.0f;
@@ -1754,6 +1774,54 @@ void RenderGrid() {
         }
     }
 
+    if (cancelAnimation && cancelProgress < 1.0f) {
+        SharedSrwLockGuard imageGuard(g_dropImageLock);
+        if (g_dropImageWidth > 0 && g_dropImageHeight > 0 &&
+            !g_dropImagePixels.empty()) {
+            const unsigned bitmapGeneration = g_dragGeneration.load();
+            if (g_dropAnimationBitmap &&
+                g_dropAnimationBitmapGeneration != bitmapGeneration) {
+                g_dropAnimationBitmap->Release();
+                g_dropAnimationBitmap = nullptr;
+                g_dropAnimationBitmapGeneration = UINT_MAX;
+            }
+            if (!g_dropAnimationBitmap) {
+                const D2D1_BITMAP_PROPERTIES properties = {
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                      D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f
+                };
+                if (SUCCEEDED(g_d2dTarget->CreateBitmap(
+                        D2D1::SizeU(static_cast<UINT32>(g_dropImageWidth),
+                                    static_cast<UINT32>(g_dropImageHeight)),
+                        g_dropImagePixels.data(),
+                        static_cast<UINT32>(g_dropImageWidth * sizeof(uint32_t)),
+                        &properties, &g_dropAnimationBitmap))) {
+                    g_dropAnimationBitmapGeneration = bitmapGeneration;
+                }
+            }
+
+            if (g_dropAnimationBitmap) {
+                const float eased = SmoothStep(cancelProgress);
+                const float opacity = 1.0f - eased;
+                const float centerX = static_cast<float>(
+                    cursor.x - g_dropImageOffset.x +
+                    g_dropImageWidth * 0.5f - surfaceOrigin.x);
+                const float centerY = static_cast<float>(
+                    cursor.y - g_dropImageOffset.y +
+                    g_dropImageHeight * 0.5f - surfaceOrigin.y);
+                const float halfW = g_dropImageWidth * 0.5f;
+                const float halfH = g_dropImageHeight * 0.5f;
+                const D2D1_RECT_F destination = D2D1::RectF(
+                    centerX - halfW, centerY - halfH,
+                    centerX + halfW, centerY + halfH);
+                g_d2dTarget->DrawBitmap(
+                    g_dropAnimationBitmap, destination, opacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+        }
+    }
+
     const HRESULT drawResult = g_d2dTarget->EndDraw();
     if (FAILED(drawResult)) {
         g_hasLastScene = false;
@@ -1791,6 +1859,7 @@ void RenderGrid() {
 }
 
 void StopDrag() {
+    g_cancelAnimationActive.store(false);
     HWND listView = g_listView.load();
     if (g_dragImageListViewSubclassed.exchange(false) && listView && IsWindow(listView)) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(listView, DragImageSubclassProc);
@@ -2787,6 +2856,18 @@ LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
 
 void FinishDrag(HRESULT result) {
     if (!g_dragActive.load()) return;
+    if (result == DRAGDROP_S_CANCEL) {
+        POINT cursor = {};
+        GetCursorPos(&cursor);
+        g_releaseCursor = cursor;
+        g_releaseTick.store(GetTickCount64());
+        if (g_cancelAnimationEnabled.load()) {
+            g_cancelAnimationStart = GetTickCount64();
+            g_cancelAnimationActive.store(true);
+            WakeRenderThread();
+        }
+        return;
+    }
     if (result == DRAGDROP_S_DROP) {
         if (!g_dropFinished.exchange(true)) {
             HWND listView = g_listView.load();
@@ -2963,6 +3044,19 @@ DWORD WINAPI RenderThread(LPVOID) {
             RediscoverDesktop();
             lastDiscovery = now;
             discoverDesktop = false;
+        }
+
+        if (g_cancelAnimationActive.load()) {
+            lastActivity = now;
+            if (now - g_cancelAnimationStart >= kCancelAnimationMs) {
+                StopDrag();
+            } else if (g_rendererReady && g_desktopGridEnabled.load()) {
+                RenderGrid();
+            } else {
+                HideOverlay();
+            }
+            WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency);
+            continue;
         }
 
         const bool dragActive = g_dragActive.load();
