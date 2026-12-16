@@ -46,8 +46,7 @@ Subtle visual details that give the desktop a more refined appearance.
 ## Preview
 
 ![Desktop Grid preview](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Icon_Drag.webp)
-
-**Icon Dragging**
+ **Icon Dragging**
 
 ![Color Scheme preview](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Colorsheme.png)
 
