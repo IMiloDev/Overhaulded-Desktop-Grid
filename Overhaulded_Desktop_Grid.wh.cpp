@@ -49,6 +49,7 @@ Smooth animations that help desktop icons settle into their new positions.
 
 Subtle visual details that give the desktop a more refined appearance.
 
+- Optional low-intensity live background blur behind the desktop icons while the grid is visible.
 - Translucent grid cells.
 - Folder and occupied-cell highlighting.
 - Subtle icon tilt during dragging.
@@ -196,7 +197,6 @@ constexpr float kFolderDropAnimationMs = 560.0f;
 constexpr ULONGLONG kReleaseHoldMs = 820;
 constexpr ULONGLONG kHideDroppedItemsMaxMs =
     static_cast<ULONGLONG>(kFolderDropAnimationMs) + 250;
-constexpr ULONGLONG kRendererIdleReleaseMs = 5000;
 
 struct Dib {
     HBITMAP bitmap = nullptr;
@@ -391,7 +391,47 @@ class GridFrostedHost {
 public:
     HWND Window() const { return host_; }
 
-    bool Update(POINT cursor, float blurAmount) {
+    bool Prewarm(POINT cursor, float blurAmount) {
+        if (blurAmount < 0.5f || !g_d3dDevice || !g_d2dContext ||
+            !g_compositionDevice) return false;
+
+        HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!monitor || !GetMonitorInfoW(monitor, &mi)) return false;
+
+        const RECT rect = mi.rcMonitor;
+        const int width = rect.right - rect.left;
+        const int height = rect.bottom - rect.top;
+        if (width <= 0 || height <= 0 ||
+            static_cast<uint64_t>(width) * height > 16777216ull) return false;
+
+        HWND desktopView = g_defView.load();
+        if (!desktopView || !IsWindow(desktopView)) return false;
+        const DesktopWallpaperTarget target =
+            FindDesktopWallpaperTarget(desktopView);
+        if (!target.parent || !IsWindow(target.parent) ||
+            !EnsureWindow(target.parent)) return false;
+
+        const int radius = std::clamp(
+            static_cast<int>(std::lround(blurAmount)), 0, 20);
+        const bool rebuild = monitor_ != monitor ||
+            memcmp(&lastRect_, &rect, sizeof(rect)) != 0 ||
+            radius != lastRadius_ || !pixelsReady_;
+        if (rebuild) {
+            if (!BuildWallpaper(width, height, radius)) return false;
+            if (sourceBitmap_) { sourceBitmap_->Release(); sourceBitmap_ = nullptr; }
+            sourceBitmapWidth_ = sourceBitmapHeight_ = 0;
+        }
+        if (!EnsureCompositionResources(width, height)) return false;
+
+        monitor_ = monitor;
+        lastRect_ = rect;
+        lastRadius_ = radius;
+        return true;
+    }
+
+    bool Update(POINT cursor, float blurAmount, float opacityMultiplier = 1.0f) {
         if (blurAmount < 0.5f) { Hide(); return true; }
         HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi = {};
@@ -444,6 +484,7 @@ public:
         float fadeProgress = std::clamp(
             static_cast<float>(now - fadeStartTick_) / 220.0f, 0.0f, 1.0f);
         fadeProgress = fadeProgress * fadeProgress * (3.0f - 2.0f * fadeProgress);
+        fadeProgress *= std::clamp(opacityMultiplier, 0.0f, 1.0f);
         if (!PresentCompositionFrame(width, height, fadeProgress)) {
             Hide(); return false;
         }
@@ -1269,6 +1310,9 @@ LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
 ULONGLONG g_dragStartTick = 0;
 POINT g_releaseCursor = {};
 std::atomic<bool> g_dropFinished{false};
+std::atomic<bool> g_blurDropFadeActive{false};
+std::atomic<ULONGLONG> g_blurDropFadeStart{0};
+constexpr ULONGLONG kBlurDropFadeDurationMs = 220;
 std::vector<uint32_t> g_dropImagePixels;
 int g_dropImageWidth = 0;
 int g_dropImageHeight = 0;
@@ -2306,8 +2350,22 @@ void RenderGrid() {
     }
 
     if (g_desktopBlurEnabled.load()) {
-        g_gridFrosted.Update(cursor,
-            static_cast<float>(g_desktopBlurAmount.load()));
+        float blurOpacity = 1.0f;
+        if (g_blurDropFadeActive.load()) {
+            const ULONGLONG fadeStart = g_blurDropFadeStart.load();
+            const ULONGLONG fadeElapsed = now >= fadeStart ? now - fadeStart : 0;
+            const float progress = std::clamp(
+                static_cast<float>(fadeElapsed) / kBlurDropFadeDurationMs,
+                0.0f, 1.0f);
+            const float eased = progress * progress * (3.0f - 2.0f * progress);
+            blurOpacity = 1.0f - eased;
+        }
+        if (blurOpacity > 0.001f) {
+            g_gridFrosted.Update(cursor,
+                static_cast<float>(g_desktopBlurAmount.load()), blurOpacity);
+        } else {
+            g_gridFrosted.Hide();
+        }
     } else {
         g_gridFrosted.Hide();
     }
@@ -3350,6 +3408,11 @@ void FinishDrag(HRESULT result) {
         return;
     }
     if (result == DRAGDROP_S_DROP) {
+        g_releaseCursor = {};
+        GetCursorPos(&g_releaseCursor);
+        g_blurDropFadeStart.store(GetTickCount64());
+        g_blurDropFadeActive.store(true);
+        WakeRenderThread();
         if (!g_dropFinished.exchange(true)) {
             HWND listView = g_listView.load();
             RECT folderBounds = {};
@@ -3508,8 +3571,8 @@ DWORD WINAPI RenderThread(LPVOID) {
     HANDLE wakeEvent = g_wakeEvent;
     ULONGLONG lastDiscovery = 0;
     bool discoverDesktop = true;
-    ULONGLONG lastActivity = GetTickCount64();
     ULONGLONG nextRendererAttempt = 0;
+    bool blurPrewarmed = false;
     LARGE_INTEGER renderQpcFrequency = {};
     QueryPerformanceFrequency(&renderQpcFrequency);
 
@@ -3528,8 +3591,29 @@ DWORD WINAPI RenderThread(LPVOID) {
             discoverDesktop = false;
         }
 
+        if (!g_dragActive.load() && !g_iconSettleActive.load() &&
+            !g_cancelAnimationActive.load() && g_desktopGridEnabled.load()) {
+            if (!g_rendererReady && now >= nextRendererAttempt) {
+                g_rendererReady = InitializeRenderer();
+                if (!g_rendererReady) nextRendererAttempt = now + 1000;
+            }
+            if (!g_desktopBlurEnabled.load()) {
+                blurPrewarmed = false;
+            } else if (g_rendererReady && !blurPrewarmed &&
+                now >= nextRendererAttempt &&
+                g_desktopBlurAmount.load() >= 1) {
+                POINT prewarmCursor = {};
+                if (GetCursorPos(&prewarmCursor) &&
+                    g_gridFrosted.Prewarm(prewarmCursor,
+                        static_cast<float>(g_desktopBlurAmount.load()))) {
+                    blurPrewarmed = true;
+                } else {
+                    nextRendererAttempt = now + 1000;
+                }
+            }
+        }
+
         if (g_cancelAnimationActive.load()) {
-            lastActivity = now;
             if (now - g_cancelAnimationStart >= kCancelAnimationMs) {
                 StopDrag();
             } else if (g_rendererReady && g_desktopGridEnabled.load()) {
@@ -3542,8 +3626,6 @@ DWORD WINAPI RenderThread(LPVOID) {
         }
 
         const bool dragActive = g_dragActive.load();
-        if (dragActive || g_iconSettleActive.load()) lastActivity = now;
-
         if (dragActive) {
             if (g_desktopGridEnabled.load() && !g_rendererReady &&
                 now >= nextRendererAttempt) {
@@ -3582,16 +3664,38 @@ DWORD WINAPI RenderThread(LPVOID) {
             }
         }
 
-        if (g_iconSettleActive.load()) {
-            if (g_desktopGridEnabled.load() && g_desktopBlurEnabled.load()) {
-                POINT settleCursor = g_releaseCursor;
-                if (g_rendererReady) {
-                    g_gridFrosted.Update(settleCursor,
-                        static_cast<float>(g_desktopBlurAmount.load()));
-                }
+        if (g_blurDropFadeActive.load()) {
+            const ULONGLONG fadeStart = g_blurDropFadeStart.load();
+            const ULONGLONG fadeElapsed = now >= fadeStart ? now - fadeStart : 0;
+            const float fadeProgress = std::clamp(
+                static_cast<float>(fadeElapsed) / kBlurDropFadeDurationMs,
+                0.0f, 1.0f);
+            const float eased = fadeProgress * fadeProgress *
+                (3.0f - 2.0f * fadeProgress);
+            const float blurOpacity = 1.0f - eased;
+            if (g_desktopGridEnabled.load() && g_desktopBlurEnabled.load() &&
+                g_rendererReady && blurOpacity > 0.001f) {
+                g_gridFrosted.Update(g_releaseCursor,
+                    static_cast<float>(g_desktopBlurAmount.load()), blurOpacity);
             } else {
                 g_gridFrosted.Hide();
             }
+            if (fadeProgress >= 1.0f) {
+                g_blurDropFadeActive.store(false);
+                g_gridFrosted.Hide();
+            }
+            if (g_iconSettleActive.load()) {
+                if (g_overlay && IsWindowVisible(g_overlay)) ShowWindow(g_overlay, SW_HIDE);
+                WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency);
+                continue;
+            }
+            if (fadeProgress < 1.0f) {
+                WaitForRenderFrame(iconSettleTimer, loopQpc, renderQpcFrequency);
+                continue;
+            }
+        }
+
+        if (g_iconSettleActive.load()) {
             if (g_overlay && IsWindowVisible(g_overlay)) {
                 ShowWindow(g_overlay, SW_HIDE);
             }
@@ -3599,11 +3703,9 @@ DWORD WINAPI RenderThread(LPVOID) {
             continue;
         }
 
+        g_gridFrosted.Hide();
         HideOverlay();
 
-        if (g_rendererReady && now - lastActivity >= kRendererIdleReleaseMs) {
-            ShutdownRenderer();
-        }
         WaitIdle(wakeEvent, g_hideDroppedItems.load() ? 50 : 1000);
     }
 
