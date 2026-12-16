@@ -49,7 +49,6 @@ Smooth animations that help desktop icons settle into their new positions.
 
 Subtle visual details that give the desktop a more refined appearance.
 
-- Optional low-intensity live background blur behind the desktop icons while the grid is visible.
 - Translucent grid cells.
 - Folder and occupied-cell highlighting.
 - Subtle icon tilt during dragging.
