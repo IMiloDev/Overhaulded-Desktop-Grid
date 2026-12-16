@@ -49,6 +49,7 @@ Smooth animations that help desktop icons settle into their new positions.
 
 Subtle visual details that give the desktop a more refined appearance.
 
+- Optional low-intensity live background blur behind the desktop icons while the grid is visible.
 - Translucent grid cells.
 - Folder and occupied-cell highlighting.
 - Subtle icon tilt during dragging.
@@ -85,7 +86,7 @@ See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid?tab=MIT-1
   - EnableDesktopGrid: true
     $name: Enable Desktop Grid
     $description: Show the proximity-based desktop grid while dragging icons.
-  - EnableDesktopBlur: true
+  - EnableDesktopBlur: false
     $name: Enable Desktop Blur
     $description: Apply subtle live Gaussian blur to the desktop background while keeping desktop icons above it.
   - DesktopBlurAmount: 5
