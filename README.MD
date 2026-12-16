@@ -51,7 +51,7 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ![Color Scheme preview](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Colorsheme.png)
 
-**Color Scheme**
+**Color Scheme** 
 
 - 🟥 **Red:** Recycle Bin
 - 🟨 **Yellow:** Cell occupied by a folder
