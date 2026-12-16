@@ -7,7 +7,7 @@
 // @github          https://github.com/IMiloDev
 // @homepage        https://github.com/IMiloDev/Overhaulded-Desktop-Grid
 // @include         explorer.exe
-// @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -loleaut32 -lshell32 -lwindowscodecs
+// @compilerOptions -lcomctl32 -ld2d1 -ld3d11 -ldxgi -ldcomp -lgdi32 -luser32 -luuid -lole32 -lshell32 -lwindowscodecs
 // ==/WindhawkMod==
 // ==WindhawkModReadme==
 /*
@@ -17,7 +17,7 @@ A visual enhancement for the Windows desktop, bringing a more dynamic and polish
 
 Modern Desktop Environment Manage introduces an interactive desktop grid, visual drop-target feedback, and smooth icon settling animations — while keeping the familiar Windows desktop workflow.
 
-You can also [see the original repo here.](https://github.com/IMiloDev/Overhaulded-Desktop-Grid)
+You can also can [see the original repo here.](https://github.com/IMiloDev/Overhaulded-Desktop-Grid)
 
 ![Modern Desktop Environment Manage](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/thumbnail.png)
 
@@ -49,6 +49,7 @@ Smooth animations that help desktop icons settle into their new positions.
 
 Subtle visual details that give the desktop a more refined appearance.
 
+- Optional low-intensity live background blur behind the desktop icons while the grid is visible.
 - Translucent grid cells.
 - Folder and occupied-cell highlighting.
 - Subtle icon tilt during dragging.
@@ -64,7 +65,7 @@ Subtle visual details that give the desktop a more refined appearance.
 
 ![Color Scheme preview](https://raw.githubusercontent.com/IMiloDev/Overhaulded-Desktop-Grid/main/assets/Colorsheme.png)
 
-**Color Scheme** 
+**Color Scheme**
 
 - 🟥 **Red:** Recycle Bin
 - 🟨 **Yellow:** Cell occupied by a folder
@@ -140,7 +141,6 @@ See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid?tab=MIT-1
 #include <shellapi.h>
 #include <d2d1.h>
 #include <d2d1_1.h>
-#include <d2d1effects.h>
 #include <wincodec.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -160,11 +160,14 @@ See the [LICENSE](https://github.com/IMiloDev/Overhaulded-Desktop-Grid?tab=MIT-1
 #include <climits>
 #include <cstdint>
 #include <vector>
-#include <optional>
+#include <string>
 
 namespace {
 
 constexpr UINT_PTR kSubclassId = 0x4F444747;
+constexpr float kGridFrostedFadeInDurationMs = 220.0f;
+
+float SmoothStep(float value);
 constexpr int kFrameIntervalMs = 16;
 constexpr LONGLONG kIconSettleFrameInterval100ns = 166667;
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -318,7 +321,6 @@ int g_lastOverlayWidth = 0;
 int g_lastOverlayHeight = 0;
 bool g_overlayPositionValid = false;
 
-} // namespace
 
 constexpr wchar_t kGridFrostedHostClass[] = L"OverhauldedGridWallpaperBlurHost";
 UINT g_gridFrostedHostCommandMessage = 0;
@@ -376,7 +378,7 @@ DesktopWallpaperTarget FindDesktopWallpaperTarget(HWND desktopView) {
     if (wcscmp(parentClass, L"Progman") == 0) {
         target.desktopView = desktopView;
         target.raisedDesktop =
-            (GetWindowLongPtrW(desktopParent, GWL_EXSTYLE) & 0x00200000L) != 0;
+            (GetWindowLongPtrW(desktopParent, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
 
         if (target.raisedDesktop) {
             target.parent = desktopParent;
@@ -412,39 +414,48 @@ class GridFrostedHost {
 public:
     HWND Window() const { return host_; }
 
-    bool Prewarm(POINT cursor, float blurAmount) {
+    bool PrepareWallpaperForCursor(POINT cursor, float blurAmount,
+                                   HMONITOR& monitor, RECT& rect,
+                                   int& width, int& height, int& radius) {
         if (blurAmount < 0.5f) return false;
-        HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi = {};
         mi.cbSize = sizeof(mi);
         if (!monitor || !GetMonitorInfoW(monitor, &mi)) return false;
-        const RECT rect = mi.rcMonitor;
-        const int width = rect.right - rect.left;
-        const int height = rect.bottom - rect.top;
+        rect = mi.rcMonitor;
+        width = rect.right - rect.left;
+        height = rect.bottom - rect.top;
         if (width <= 0 || height <= 0 ||
             static_cast<uint64_t>(width) * height > 16777216ull) return false;
-        const int radius = std::clamp(static_cast<int>(std::lround(blurAmount)), 0, 20);
-        if (monitor_ == monitor && memcmp(&lastRect_, &rect, sizeof(rect)) == 0 &&
-            radius == lastRadius_ && pixelsReady_) return true;
+        radius = std::clamp(static_cast<int>(std::lround(blurAmount)), 0, 20);
+        const bool rebuild = monitor_ != monitor ||
+            memcmp(&lastRect_, &rect, sizeof(rect)) != 0 ||
+            radius != lastRadius_ || !pixelsReady_;
+        if (!rebuild) return true;
         if (!BuildWallpaper(width, height, radius)) return false;
+        if (sourceBitmap_) { sourceBitmap_->Release(); sourceBitmap_ = nullptr; }
+        sourceBitmapWidth_ = sourceBitmapHeight_ = 0;
         monitor_ = monitor;
         lastRect_ = rect;
         lastRadius_ = radius;
         return true;
     }
 
+    bool Prewarm(POINT cursor, float blurAmount) {
+        HMONITOR monitor = nullptr;
+        RECT rect = {};
+        int width = 0, height = 0, radius = 0;
+        return PrepareWallpaperForCursor(cursor, blurAmount,
+            monitor, rect, width, height, radius);
+    }
+
     bool Update(POINT cursor, float blurAmount, float opacityMultiplier = 1.0f) {
         if (blurAmount < 0.5f) { Hide(); return true; }
-        HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi = {};
-        mi.cbSize = sizeof(mi);
-        if (!monitor || !GetMonitorInfoW(monitor, &mi)) { Hide(); return false; }
-
-        const RECT rect = mi.rcMonitor;
-        const int width = rect.right - rect.left;
-        const int height = rect.bottom - rect.top;
-        if (width <= 0 || height <= 0 ||
-            static_cast<uint64_t>(width) * height > 16777216ull) {
+        HMONITOR monitor = nullptr;
+        RECT rect = {};
+        int width = 0, height = 0, radius = 0;
+        if (!PrepareWallpaperForCursor(cursor, blurAmount,
+                monitor, rect, width, height, radius)) {
             Hide(); return false;
         }
 
@@ -454,18 +465,6 @@ public:
             FindDesktopWallpaperTarget(desktopView);
         if (!target.parent || !IsWindow(target.parent)) { Hide(); return false; }
         if (!EnsureWindow(target.parent, desktopView)) return false;
-
-        const int radius = std::clamp(static_cast<int>(std::lround(blurAmount)), 0, 20);
-        const bool rebuild = monitor_ != monitor ||
-            memcmp(&lastRect_, &rect, sizeof(rect)) != 0 ||
-            radius != lastRadius_ || !pixelsReady_;
-        if (rebuild) {
-            if (!BuildWallpaper(width, height, radius)) {
-                Hide(); return false;
-            }
-            if (sourceBitmap_) { sourceBitmap_->Release(); sourceBitmap_ = nullptr; }
-            sourceBitmapWidth_ = sourceBitmapHeight_ = 0;
-        }
 
         const POINT childPosition = {rect.left, rect.top};
         const bool targetChanged = hostParent_ != target.parent ||
@@ -499,8 +498,9 @@ public:
         const ULONGLONG now = GetTickCount64();
         if (!shown_) fadeStartTick_ = now;
         float fadeProgress = std::clamp(
-            static_cast<float>(now - fadeStartTick_) / 220.0f, 0.0f, 1.0f);
-        fadeProgress = fadeProgress * fadeProgress * (3.0f - 2.0f * fadeProgress);
+            static_cast<float>(now - fadeStartTick_) / kGridFrostedFadeInDurationMs,
+            0.0f, 1.0f);
+        fadeProgress = SmoothStep(fadeProgress);
         fadeProgress *= std::clamp(opacityMultiplier, 0.0f, 1.0f);
         if (!PresentCompositionFrame(width, height, fadeProgress)) {
             Hide(); return false;
@@ -876,8 +876,6 @@ private:
     bool compositionAttached_ = false;
 };
 static GridFrostedHost g_gridFrosted;
-
-namespace {
 
 LRESULT HandleGridFrostedHostCommand(HWND hwnd, LPARAM lParam);
 
@@ -1438,9 +1436,9 @@ void LoadSettings() {
     g_iconSettlingEnabled.store(Wh_GetIntSetting(L"IconSettling.EnableIconSettling") != 0);
     g_iconSettleDurationMs.store(std::clamp(
         Wh_GetIntSetting(L"IconSettling.IconSettleDuration"), 100, 1000));
-    PCWSTR frameRate = Wh_GetStringSetting(L"IconSettling.IconSettleFrameRate");
-    const bool use30Fps = frameRate && wcscmp(frameRate, L"30") == 0;
-    Wh_FreeStringSetting(frameRate);
+    const auto frameRate = WindhawkUtils::StringSetting::make(
+        L"IconSettling.IconSettleFrameRate");
+    const bool use30Fps = wcscmp(frameRate.get(), L"30") == 0;
     g_iconSettleFrameRate.store(use30Fps ? 30 : 60);
     if (!g_iconTiltEnabled.load()) {
         g_tiltX.store(0.0f);
@@ -3238,6 +3236,9 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
     g_baseCenter.y += static_cast<LONG>(std::lround(g_pitchY * kGridVerticalOffsetCells));
     CacheFolderCells(listView, notification->iItem);
     g_dragButton = notification->hdr.code == LVN_BEGINRDRAG ? VK_RBUTTON : VK_LBUTTON;
+    // A new drag takes priority over the previous drop's blur fade.
+    g_blurDropFadeActive.store(false);
+    g_blurDropFadeStart.store(0);
     g_releaseTick = 0;
     g_dropFinished = false;
     g_dragStartTick = GetTickCount64();
@@ -3814,8 +3815,7 @@ DWORD WINAPI RenderThread(LPVOID) {
             const float fadeProgress = std::clamp(
                 static_cast<float>(fadeElapsed) / kBlurDropFadeDurationMs,
                 0.0f, 1.0f);
-            const float eased = fadeProgress * fadeProgress *
-                (3.0f - 2.0f * fadeProgress);
+            const float eased = SmoothStep(fadeProgress);
             const float blurOpacity = 1.0f - eased;
             if (g_desktopGridEnabled.load() && g_desktopBlurEnabled.load() &&
                 g_rendererReady && blurOpacity > 0.001f) {
@@ -3866,7 +3866,7 @@ DWORD WINAPI RenderThread(LPVOID) {
     return 0;
 }
 
-}
+} // namespace
 
 BOOL Wh_ModInit() {
     LoadSettings();
