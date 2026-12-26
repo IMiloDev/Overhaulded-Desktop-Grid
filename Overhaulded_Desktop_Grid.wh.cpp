@@ -421,6 +421,8 @@ DesktopWallpaperTarget FindDesktopWallpaperTarget(HWND desktopView) {
     return target;
 }
 
+static int CurrentBlurAlpha();
+
 class GridFrostedHost {
 public:
     HWND Window() const { return host_; }
@@ -470,6 +472,7 @@ public:
     }
 
     bool Prewarm(POINT cursor, float blurAmount) {
+        return true;  // metodo anterior desactivado
         HMONITOR monitor = nullptr;
         RECT rect = {};
         int width = 0, height = 0, radius = 0;
@@ -478,6 +481,7 @@ public:
     }
 
     bool Update(POINT cursor, float blurAmount, float opacityMultiplier = 1.0f) {
+        return true;  // metodo anterior desactivado
         if (blurAmount < 0.5f) { Hide(); return true; }
         HMONITOR monitor = nullptr;
         RECT rect = {};
@@ -540,6 +544,31 @@ public:
         return true;
     }
 
+    // Pinta el fondo desenfocado en la lista de iconos, antes de los iconos.
+    bool PaintBehindIcons(HDC dc, HWND listView, int blurAmount) {
+        POINT cursor = {}, origin = {};
+        GetCursorPos(&cursor);
+        ClientToScreen(listView, &origin);
+        HMONITOR monitor = nullptr;
+        RECT rc = {};
+        int width = 0, height = 0, radius = 0;
+        if (!PrepareWallpaperForCursor(cursor, static_cast<float>(blurAmount),
+                monitor, rc, width, height, radius)) {
+            Wh_Log(L"blur: no se pudo preparar el fondo");
+            return false;
+        }
+        if (paintDirty_ || paintDib_.width != width || paintDib_.height != height) {
+            if (!paintDib_.Create(width, height)) return false;
+            memcpy(paintDib_.bits, pixels_.data(),
+                   pixels_.size() * sizeof(uint32_t));
+            paintDirty_ = false;
+        }
+        const BLENDFUNCTION blend = {AC_SRC_OVER, 0,
+            static_cast<BYTE>(CurrentBlurAlpha()), AC_SRC_ALPHA};
+        return GdiAlphaBlend(dc, rc.left - origin.x, rc.top - origin.y,
+            width, height, paintDib_.dc, 0, 0, width, height, blend) != FALSE;
+    }
+
     void Hide() {
         if (host_ && shown_) {
             GridFrostedHostCommand command = {};
@@ -578,6 +607,8 @@ public:
 
     void Shutdown() {
         Hide();
+        paintDib_.Destroy();
+        paintDirty_ = true;
         ReleaseCompositionResources();
         if (host_) {
             GridFrostedHostCommand command = {};
@@ -833,6 +864,7 @@ private:
                 }
             }
             pixelsReady_ = true;
+            paintDirty_ = true;
             success = true;
         } while (false);
 
@@ -901,6 +933,8 @@ private:
     int hostWidth_ = 0;
     int hostHeight_ = 0;
     bool pixelsReady_ = false;
+    Dib paintDib_;
+    bool paintDirty_ = true;
     std::wstring wallpaperPath_;
     FILETIME wallpaperWriteTime_ = {};
     std::wstring failedWallpaperPath_;
@@ -922,6 +956,42 @@ private:
     bool compositionAttached_ = false;
 };
 static GridFrostedHost g_gridFrosted;
+[[clang::no_destroy]] static GridFrostedHost g_blurPainter;  // solo hilo de la interfaz
+static std::atomic<bool> g_blurPaintActive{false};
+static std::atomic<bool> g_blurAnimating{false};
+static std::atomic<bool> g_blurFadeIn{false};
+static std::atomic<ULONGLONG> g_blurPaintFadeStart{0};
+static std::atomic<int> g_blurFadeFrom{0};
+constexpr ULONGLONG kBlurPaintFadeMs = 220;
+
+static int CurrentBlurAlpha() {
+    const float t = std::clamp(static_cast<float>(
+        GetTickCount64() - g_blurPaintFadeStart.load()) / kBlurPaintFadeMs,
+        0.0f, 1.0f);
+    const float eased = t * t * (3.0f - 2.0f * t);
+    const int from = g_blurFadeFrom.load();
+    const int to = g_blurFadeIn.load() ? 255 : 0;
+    return from + static_cast<int>(std::lround((to - from) * eased));
+}
+
+static void StartBlurFade(bool fadeIn) {
+    g_blurFadeFrom = g_blurPaintActive.load() ? CurrentBlurAlpha() : 0;
+    g_blurFadeIn = fadeIn;
+    g_blurPaintFadeStart = GetTickCount64();
+    g_blurPaintActive = true;
+    g_blurAnimating = true;
+}
+
+// La llama el hilo de renderizado: pide un repintado por fotograma.
+static void TickBlurFade() {
+    if (!g_blurAnimating.load()) return;
+    if (GetTickCount64() - g_blurPaintFadeStart.load() >= kBlurPaintFadeMs) {
+        g_blurAnimating = false;
+        if (!g_blurFadeIn.load()) g_blurPaintActive = false;
+    }
+    HWND listView = g_listView.load();
+    if (listView) InvalidateRect(listView, nullptr, FALSE);
+}
 
 uint64_t MixSceneHash(uint64_t hash, int64_t value) {
     hash ^= static_cast<uint64_t>(value);
@@ -3319,6 +3389,14 @@ void BeginDrag(HWND listView, const NMLISTVIEW* notification) {
         g_dragImageListViewSubclassed.store(WindhawkUtils::SetWindowSubclassFromAnyThread(
             listView, DragImageSubclassProc, kDragImageSubclassId));
     }
+    if (g_desktopBlurEnabled.load()) {
+        // Componer fondo, blur e iconos fuera de pantalla evita parpadeos.
+        Wh_Log(L"blur: doble bufer previo = %d",
+            (extendedStyle & LVS_EX_DOUBLEBUFFER) != 0);
+        SendMessageW(listView, LVM_SETEXTENDEDLISTVIEWSTYLE,
+            LVS_EX_DOUBLEBUFFER, LVS_EX_DOUBLEBUFFER);
+        StartBlurFade(true);
+    }
     WakeRenderThread();
 }
 
@@ -3376,6 +3454,13 @@ LRESULT CALLBACK DefViewSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
         const NMHDR* header = reinterpret_cast<const NMHDR*>(lParam);
         HWND listView = g_listView.load();
         if (header && listView && header->hwndFrom == listView) {
+            if (header->code == NM_CUSTOMDRAW && g_blurPaintActive.load()) {
+                auto* paint = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (paint->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    g_blurPainter.PaintBehindIcons(paint->nmcd.hdc, listView,
+                        g_desktopBlurAmount.load());
+                }
+            }
             if (header->code == NM_CUSTOMDRAW && g_hideDroppedItems.load()) {
                 NMLVCUSTOMDRAW* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
                 if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) {
@@ -3591,6 +3676,10 @@ LRESULT CALLBACK DragImageSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
 
 
 void FinishDrag(HRESULT result) {
+    if (g_blurPaintActive.load()) {
+        StartBlurFade(false);
+        WakeRenderThread();
+    }
     if (!g_dragActive.load()) return;
     if (result == DRAGDROP_S_CANCEL) {
         POINT cursor = {};
@@ -3820,6 +3909,7 @@ DWORD WINAPI RenderThread(LPVOID) {
         const ULONGLONG now = GetTickCount64();
 
         PumpMessages();
+        TickBlurFade();
         ExpireHiddenDroppedItems(now);
         ReleaseInactiveDropAnimationBitmap();
         UpdateIconSettle(now);
@@ -3969,7 +4059,8 @@ DWORD WINAPI RenderThread(LPVOID) {
         g_gridFrosted.Hide();
         HideOverlay();
 
-        WaitIdle(wakeEvent, g_hideDroppedItems.load() ? 50 : 1000);
+        WaitIdle(wakeEvent, g_blurAnimating.load() ? kFrameIntervalMs
+            : g_hideDroppedItems.load() ? 50 : 1000);
     }
 
     if (iconSettleTimer) {
@@ -4055,6 +4146,8 @@ void Wh_ModUninit() {
         CloseHandle(g_wakeEvent);
         g_wakeEvent = nullptr;
     }
+    g_blurPaintActive = false;
+    g_blurPainter.Shutdown();
 }
 
 void Wh_ModSettingsChanged() {
