@@ -2,7 +2,7 @@
 // @id              overhaulded-desktop-grid
 // @name            Overhaulded Desktop Grid
 // @description     Shows a proximity-based drop grid while dragging desktop icons, with icon settling and tilt animations.
-// @version         1.0.1
+// @version         1.0.11
 // @author          IMiloDev
 // @github          https://github.com/IMiloDev
 // @homepage        https://github.com/IMiloDev/Overhaulded-Desktop-Grid
